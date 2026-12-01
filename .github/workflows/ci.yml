@@ -80,17 +80,22 @@ jobs:
         run: pnpm install --frozen-lockfile && pnpm build
       - if: steps.version.outputs.new == 'true'
         # npm itself does the OIDC exchange (npm >= 11.5.1, ensured above), on the tarball pnpm packed.
-        # NODE_AUTH_TOKEN is set empty: without it setup-node's .npmrc carries a placeholder token,
-        # which npm sends instead of the OIDC one, and the registry answers E404.
+        # A refused exchange is logged only at verbose level, and npm then falls back to whatever
+        # token .npmrc holds: NODE_AUTH_TOKEN is set empty so that shows as ENEEDAUTH, not as a
+        # misleading E404 from setup-node's placeholder token.
         env:
           NODE_AUTH_TOKEN: ''
         run: |
           set -euo pipefail
           pnpm pack --pack-destination "$RUNNER_TEMP/pack"
-          npm publish "$RUNNER_TEMP"/pack/*.tgz --access public --provenance --ignore-scripts
+          npm publish "$RUNNER_TEMP"/pack/*.tgz --access public --provenance --ignore-scripts --loglevel verbose
       - if: steps.version.outputs.new == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "v${{ steps.version.outputs.version }}" -m "Release v${{ steps.version.outputs.version }}"
-          git push origin "v${{ steps.version.outputs.version }}"
+          tag="v${{ steps.version.outputs.version }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "$tag already pushed"; exit 0
+          fi
+          git tag -a "$tag" -m "Release $tag"
+          git push origin "$tag"
