@@ -190,7 +190,7 @@ const pending = await importEncrypted(persistence, text, { passphrase });       
 
 - Queries run on the decrypted items in memory (each list reads the whole collection), so no field stays queryable in the store. That suits collections of up to a few thousand records.
 - Give each collection its own `context` when one key serves several, or an item could be copied from one to the other. Values go through JSON (Dates come back as strings); items need their id before they are created; deletes work while locked.
-- An item `getList` cannot read (altered, foreign) is left out and reported (`onUnreadable`); when none can be read (a wrong key), it throws rather than show an empty store.
+- An item `getList` cannot read (altered, foreign, sealed with another key) is left out and reported to `onUnreadable` (default: a console warning only, so handle it if a shrinking list must be noticed); when none can be read (a wrong key), it throws rather than show an empty store.
 - The passphrase screen is the app's. Lock also means clearing what the UI already shows. Holding the key in memory only means a reload asks again; that is the point.
 - A forgotten passphrase loses the data: say so where the passphrase is set, and offer an encrypted export as the backup.
 - `deriveKey` is a seam: pass a memory-hard function (scrypt or Argon2id from a WASM library) through `openEncryptedFile(..., {deriveKey})` and your own key setup when the threat model warrants it.
