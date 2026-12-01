@@ -79,7 +79,15 @@ jobs:
       - if: steps.version.outputs.new == 'true'
         run: pnpm install --frozen-lockfile && pnpm build
       - if: steps.version.outputs.new == 'true'
-        run: pnpm publish --access public --no-git-checks --provenance
+        # npm itself does the OIDC exchange (npm >= 11.5.1, ensured above), on the tarball pnpm packed.
+        # NODE_AUTH_TOKEN is set empty: without it setup-node's .npmrc carries a placeholder token,
+        # which npm sends instead of the OIDC one, and the registry answers E404.
+        env:
+          NODE_AUTH_TOKEN: ''
+        run: |
+          set -euo pipefail
+          pnpm pack --pack-destination "$RUNNER_TEMP/pack"
+          npm publish "$RUNNER_TEMP"/pack/*.tgz --access public --provenance --ignore-scripts
       - if: steps.version.outputs.new == 'true'
         run: |
           git config user.name "github-actions[bot]"
