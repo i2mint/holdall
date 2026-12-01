@@ -13,7 +13,10 @@ export type HoldallErrorCode =
   | 'async-schema'
   | 'unknown-codec'
   | 'async-codec'
-  | 'bad-payload';
+  | 'bad-payload'
+  | 'locked'
+  | 'decrypt-failed'
+  | 'no-crypto';
 
 // A registry symbol, so `isHoldallError` works across bundles and entry points (CJS copies the class).
 const BRAND = Symbol.for('holdall.error');

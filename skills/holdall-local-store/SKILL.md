@@ -1,7 +1,7 @@
 ---
 name: holdall-local-store
 description: >-
-  Where records live in the browser and how to keep them safe. Use when asked to "save the user's data locally", "persist state", "use localStorage or IndexedDB", "localStorage vs IndexedDB vs OPFS", "idb-keyval / Dexie / idb", "store without a backend", "don't lose my input", "autosave", "restore draft", "migrate stored data", "change the schema of saved data", "version the storage", "QuotaExceededError", "storage is full", "private mode", "corrupt JSON in storage", "sync state between tabs", "zustand persist", "store images/blobs offline", "Dates lost after reload". Covers the storage decision table, one store interface as a single seam, key namespacing, envelope plus forward-only migrations, validation, JSON versus structured clone, autosave and drafts, error handling, cross-tab consistency and blobs.
+  Where records live in the browser and how to keep them safe. Use when asked to "save the user's data locally", "persist state", "use localStorage or IndexedDB", "localStorage vs IndexedDB vs OPFS", "idb-keyval / Dexie / idb", "store without a backend", "don't lose my input", "autosave", "restore draft", "migrate stored data", "change the schema of saved data", "version the storage", "QuotaExceededError", "storage is full", "private mode", "corrupt JSON in storage", "sync state between tabs", "zustand persist", "store images/blobs offline", "Dates lost after reload", "encrypt the data at rest", "passphrase-protect local data", "encrypted backup/export". Covers the storage decision table, one store interface as a single seam, key namespacing, envelope plus forward-only migrations, validation, JSON versus structured clone, autosave and drafts, error handling, cross-tab consistency, blobs and encryption at rest.
 license: MIT
 metadata:
   package: holdall
@@ -169,6 +169,31 @@ record.attachments.push({ blob: id, name: file.name, type: blob.type });
 ```
 
 Export bundles the referenced blobs (a zip, or one file per blob beside the JSON) rather than inlining base64, and import re-hashes them. Remove orphans with a mark-and-sweep on idle, never at delete time, so undo and tombstones still work. Object URLs from `URL.createObjectURL` are for display only: revoke them, and never persist them.
+
+## 11. Encryption at rest
+
+When records are sensitive (health, diaries, finances), encrypt them before they reach the store, so the browser's storage, someone holding the device, or a backup file holds ciphertext only. It does not protect against a script running in the page (XSS): that one sees what the app sees, the passphrase included. holdall does it as a provider wrapper, so the rest of the app is unchanged:
+
+```ts
+import { createKeyHolder, deriveKey, newSalt } from 'holdall';
+import { createPersistence, encrypted, exportEncrypted, importEncrypted } from 'holdall/zodal';
+
+const salt = savedSalt ?? newSalt();                 // keep it beside the data: it is not secret
+const keys = createKeyHolder();
+keys.unlock(await deriveKey(passphrase, salt));      // PBKDF2-SHA-256, 600k rounds; the key is not extractable
+const provider = encrypted<Note>(innerProvider, { key: keys, context: 'diary:note' });   // ids in clear, bodies sealed
+keys.lock();                                         // on idle or "Lock": reads and writes through it now fail with code 'locked'
+
+const file = await exportEncrypted(persistence, { key: keys, kdf: { salt } });       // ciphertext + a clear header
+const pending = await importEncrypted(persistence, text, { passphrase });            // then applyImport(pending)
+```
+
+- Queries run on the decrypted items in memory (each list reads the whole collection), so no field stays queryable in the store. That suits collections of up to a few thousand records.
+- Give each collection its own `context` when one key serves several, or an item could be copied from one to the other. Values go through JSON (Dates come back as strings); items need their id before they are created; deletes work while locked.
+- An item `getList` cannot read (altered, foreign, sealed with another key) is left out and reported to `onUnreadable` (default: a console warning only, so handle it if a shrinking list must be noticed); when none can be read (a wrong key), it throws rather than show an empty store.
+- The passphrase screen is the app's. Lock also means clearing what the UI already shows. Holding the key in memory only means a reload asks again; that is the point.
+- A forgotten passphrase loses the data: say so where the passphrase is set, and offer an encrypted export as the backup.
+- `deriveKey` is a seam: pass a memory-hard function (scrypt or Argon2id from a WASM library) through `openEncryptedFile(..., {deriveKey})` and your own key setup when the threat model warrants it.
 
 ## Pitfalls
 

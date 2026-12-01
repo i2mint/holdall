@@ -7,6 +7,7 @@
  * - `files`: save/open files and the share sheet.
  * - `durability`: persistent storage and per-platform install advice.
  * - `autosave`: debounced writes that flush when the page is hidden.
+ * - `crypto`: a passphrase-derived key held in memory, AES-GCM sealing, encrypted export files.
  *
  * The zodal facade is at `holdall/zodal`.
  */
@@ -18,3 +19,4 @@ export * from './collection';
 export * from './files';
 export * from './durability';
 export * from './autosave';
+export * from './crypto';

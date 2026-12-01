@@ -15,6 +15,8 @@ The user's data lives with the user: in the browser, in files, in links. Nothing
 | 3 | import conflict handling (`policy`, `decisions`) | `rename` with prefix `imported-` | `skip`, `overwrite`, per-key decisions from a dialog |
 | 4 | install UI | `installAdvice()` returns data (kind, steps, copy) | `@khmyznikov/pwa-install` web component |
 | 5 | validation (`schema`) | envelope checks only | any Standard Schema validator (Zod 4, Valibot, ArkType) |
+| 6 | key derivation (`deriveKey`) | PBKDF2-SHA-256, 600 000 rounds (WebCrypto, no dependency) | a memory-hard function (scrypt, Argon2id) from a WASM library |
+| 7 | where the key comes from (`key` in `encrypted`) | a `KeyHolder` held in memory, dropped by `lock()` | a `CryptoKey` or a function returning one (e.g. unwrapped by a recovery key) |
 
 **Not seams, written directly on purpose:** the envelope shape `{app, kind, version, savedAt, data}`, base64url, the payload grammar `<codec>.<body>`, the collection file shape `{items: {key: value}}` under kind `<kind>:collection`, key namespacing conventions, file naming.
 
