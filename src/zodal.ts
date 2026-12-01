@@ -8,7 +8,18 @@
  * so generated UIs show the buttons. The app still owns the rendering: the
  * conflict dialog, the install card, the toasts.
  */
-import type { DataProvider } from '@zodal/store';
+import { createInMemoryProvider, type DataProvider, type GetListParams, type ProviderCapabilities } from '@zodal/store';
+import {
+  type DeriveKey,
+  type EncryptedFile,
+  isSealed,
+  type KeySource,
+  openEncryptedFile,
+  type Sealed,
+  seal,
+  sealEncryptedFile,
+  unseal,
+} from './crypto';
 import { exportCollection, parseCollection, type ParsedCollection } from './collection';
 import { type Envelope, type EnvelopeSpec, unwrap, wrap } from './envelope';
 import { HoldallError } from './errors';
@@ -147,3 +158,136 @@ export const persistenceOperations = (): PersistenceOperation[] => [
   { name: 'holdall.saveFile', label: 'Save to file', scope: 'item' },
   { name: 'holdall.shareLink', label: 'Copy share link', scope: 'item' },
 ];
+
+// ---- encryption at rest ----
+
+/** What an {@link encrypted} provider stores: the id in clear (so the store can address it), the rest sealed. */
+export type EncryptedRecord = Record<string, unknown> & { sealed: Sealed };
+
+export interface EncryptedOptions {
+  /** The key: a `CryptoKey`, a `KeyHolder` (its `lock()` takes effect at once), or a function returning one. */
+  key: KeySource;
+  /** Field holding the unique key, kept in clear. Default `'id'`. */
+  idField?: string;
+  /** Page size used to read the whole inner collection. Default 500. */
+  pageSize?: number;
+}
+
+const itemAad = (id: string) => `holdall:item:${id}`;
+
+/**
+ * A `DataProvider<T>` that stores every item sealed (AES-GCM) in `inner`, its id alone in
+ * clear: `{[idField]: id, sealed}`. Another script on the origin, someone holding the
+ * device, and any backup of the inner store see ciphertext only; a sealed body is bound
+ * to its id, so it cannot be moved to another one.
+ *
+ * Queries (`filter`, `sort`, `search`, pagination) run on the decrypted items in memory,
+ * with zodal's in-memory semantics: no field stays queryable in the store, and each
+ * `getList` reads and decrypts the whole collection. Content fields (`getContent`,
+ * `setContent`, `getUrl`) and `subscribe` are not offered: they would pass content or
+ * events in clear.
+ *
+ * ```ts
+ * const keys = createKeyHolder();
+ * keys.unlock(await deriveKey(passphrase, salt));
+ * const provider = encrypted<Note>(createLocalStorageProvider(...), { key: keys });
+ * ```
+ */
+export function encrypted<T extends Record<string, any>>(
+  inner: DataProvider<EncryptedRecord>,
+  { key, idField = 'id', pageSize = 500 }: EncryptedOptions,
+): DataProvider<T> {
+  const idOf = (v: Partial<T> | EncryptedRecord): string => {
+    const id = (v as Record<string, unknown>)[idField];
+    if (id === undefined || id === null || id === '') {
+      throw new HoldallError('invalid', `An encrypted item needs its "${idField}" before it is stored (it is sealed with it).`);
+    }
+    return String(id);
+  };
+  const sealItem = async (value: T): Promise<EncryptedRecord> => {
+    const id = idOf(value);
+    return { [idField]: id, sealed: await seal(value, key, { aad: itemAad(id) }) } as EncryptedRecord;
+  };
+  const openItem = async (record: EncryptedRecord): Promise<T> => {
+    if (!isSealed(record?.sealed)) throw new HoldallError('bad-payload', `Item "${String(record?.[idField])}" is not sealed.`);
+    const id = idOf(record);
+    const value = await unseal<T>(record.sealed, key, { aad: itemAad(id) });
+    if (idOf(value) !== id) throw new HoldallError('decrypt-failed', `Item "${id}" holds another id.`);
+    return value;
+  };
+  const allOpen = async (): Promise<T[]> => {
+    const records: EncryptedRecord[] = [];
+    for (let page = 1; ; page++) {
+      const { data, total } = await inner.getList({ pagination: { page, pageSize } });
+      records.push(...data);
+      if (data.length === 0 || data.length < pageSize || records.length >= total) break;
+    }
+    return Promise.all(records.map(openItem));
+  };
+  const update = async (id: string, data: Partial<T>): Promise<T> => {
+    const merged = { ...(await openItem(await inner.getOne(id))), ...data, [idField]: id } as T;
+    await inner.update(id, await sealItem(merged));
+    return merged;
+  };
+
+  const provider: DataProvider<T> = {
+    async getList(params: GetListParams) {
+      return createInMemoryProvider<T>(await allOpen(), { idField }).getList(params);
+    },
+    async getOne(id) {
+      return openItem(await inner.getOne(id));
+    },
+    async create(data) {
+      await inner.create(await sealItem(data as T));
+      return data as T;
+    },
+    update,
+    async updateMany(ids, data) {
+      const out: T[] = [];
+      for (const id of ids) out.push(await update(id, data));
+      return out;
+    },
+    delete: (id) => inner.delete(id),
+    deleteMany: (ids) => inner.deleteMany(ids),
+    getCapabilities(): ProviderCapabilities {
+      const caps = inner.getCapabilities?.();
+      return {
+        canCreate: caps?.canCreate ?? true,
+        canUpdate: caps?.canUpdate ?? true,
+        canDelete: caps?.canDelete ?? true,
+        canBulkUpdate: caps?.canUpdate ?? true,
+        canBulkDelete: caps?.canBulkDelete ?? true,
+        canUpsert: Boolean(inner.upsert),
+        serverSort: true, // done here, on the decrypted items
+        serverFilter: true,
+        serverSearch: true,
+        serverPagination: true,
+      };
+    },
+  };
+  if (inner.upsert) {
+    const innerUpsert = inner.upsert.bind(inner);
+    provider.upsert = async (data: T) => {
+      await innerUpsert(await sealItem(data));
+      return data;
+    };
+  }
+  return provider;
+}
+
+/** The whole collection as an encrypted file (pass `kdf` with the salt so a passphrase alone opens it). */
+export async function exportEncrypted<T extends object>(
+  persistence: Persistence<T>,
+  { key, kdf }: { key: KeySource; kdf?: { salt: Uint8Array; iterations?: number } },
+): Promise<EncryptedFile> {
+  return sealEncryptedFile(await persistence.exportAll(), key, { kdf });
+}
+
+/** Decrypt a file from {@link exportEncrypted} and plan its import (then `persistence.applyImport`). */
+export async function importEncrypted<T extends object>(
+  persistence: Persistence<T>,
+  raw: unknown,
+  opts: ({ key: KeySource } | { passphrase: string; deriveKey?: DeriveKey }) & { equals?: (a: T, b: T) => boolean },
+): Promise<PendingImport<T>> {
+  return persistence.planImport(await openEncryptedFile(raw, opts), { equals: opts.equals });
+}

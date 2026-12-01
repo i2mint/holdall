@@ -39,8 +39,9 @@ Plus a read-only subagent, `holdall-auditor`, that audits an existing app's pers
 | files | `saveJson`, `openText`, `shareOrSave` (share sheet on phones, then save) |
 | durability | `ensurePersistence`, `detectInstallEnv`, `installAdvice`, `captureInstallPrompt` |
 | autosave | `createAutosave` (debounced, flushes on `pagehide` and when the page is hidden, retries failed writes) |
+| crypto | `deriveKey`, `newSalt`, `createKeyHolder` (`lock()`), `seal`/`unseal`, `sealEncryptedFile`/`openEncryptedFile` |
 
-**A zodal facade** (`holdall/zodal`): `createPersistence({provider, app, kind, version, schema})` over any zodal `DataProvider` gives `exportAll`, `planImport`, `applyImport`, `shareLink` and `readLink`, and `persistenceOperations()` for `defineCollection({operations})`. Your app supplies the renderings (the conflict dialog, the install card).
+**A zodal facade** (`holdall/zodal`): `createPersistence({provider, app, kind, version, schema})` over any zodal `DataProvider` gives `exportAll`, `planImport`, `applyImport`, `shareLink` and `readLink`, and `persistenceOperations()` for `defineCollection({operations})`. `encrypted(provider, {key})` keeps every item AES-GCM sealed at rest (ids in clear, queries on the decrypted items), and `exportEncrypted` / `importEncrypted` write and read ciphertext-only export files. Your app supplies the renderings (the conflict dialog, the install card).
 
 ## Installing the skills
 
