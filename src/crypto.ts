@@ -21,6 +21,16 @@ import { fromBase64Url, toBase64Url } from './link';
 
 /** PBKDF2-SHA-256 iterations: OWASP's 2023 figure for this hash. */
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
+/** The most iterations `openEncryptedFile` runs for a file's say-so (the count is read before anything is authenticated). */
+export const DEFAULT_MAX_PBKDF2_ITERATIONS = 2_000_000;
+const MAX_UINT32 = 2 ** 32 - 1;
+
+const checkIterations = (n: unknown, max = MAX_UINT32): number => {
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > max) {
+    throw new HoldallError('invalid', `PBKDF2 iterations must be a whole number from 1 to ${max}, not ${String(n)}.`);
+  }
+  return n;
+};
 export const SALT_BYTES = 16;
 const IV_BYTES = 12;
 const SEALED_VERSION = 1;
@@ -60,6 +70,7 @@ export async function deriveKey(
 ): Promise<CryptoKey> {
   if (!passphrase) throw new HoldallError('invalid', 'The passphrase is empty.');
   if (salt.length < SALT_BYTES) throw new HoldallError('invalid', `The salt needs at least ${SALT_BYTES} bytes.`);
+  checkIterations(iterations);
   const base = await subtle().importKey('raw', utf8.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
   return subtle().deriveKey(
     { name: 'PBKDF2', hash: 'SHA-256', salt: bytes(salt), iterations },
@@ -172,6 +183,10 @@ const headerAad = (h: EncryptedFileHeader) =>
  * Seal an envelope (e.g. `await persistence.exportAll()`) into an encrypted file: ciphertext
  * plus a clear header (app, kind, version, and `kdf` when given, so `openEncryptedFile` can
  * re-derive the key from a passphrase). The header is authenticated: altering it fails decryption.
+ *
+ * `kdf` must say how `key` was made: the salt and iterations given to {@link deriveKey}.
+ * A key from another derivation (another iteration count, a memory-hard function) writes
+ * a file a passphrase alone cannot open; leave `kdf` out then, and open it with the key.
  */
 export async function sealEncryptedFile(
   envelope: { app: string; kind: string; version: number },
@@ -200,7 +215,7 @@ export const isEncryptedFile = (x: unknown): x is EncryptedFile =>
  */
 export async function openEncryptedFile(
   raw: unknown,
-  opts: { key: KeySource } | { passphrase: string; deriveKey?: DeriveKey },
+  opts: ({ key: KeySource } | { passphrase: string; deriveKey?: DeriveKey }) & { maxIterations?: number },
 ): Promise<unknown> {
   let file = raw;
   if (typeof raw === 'string') {
@@ -216,9 +231,11 @@ export async function openEncryptedFile(
     key = opts.key;
   } else {
     const { kdf } = file;
-    if (!kdf || kdf.name !== 'PBKDF2' || kdf.hash !== 'SHA-256' || !Number.isInteger(kdf.iterations) || kdf.iterations < 1) {
+    if (!kdf || kdf.name !== 'PBKDF2' || kdf.hash !== 'SHA-256' || typeof kdf.salt !== 'string') {
       throw new HoldallError('invalid', 'This file does not say how to derive its key from a passphrase.');
     }
+    // read before anything is authenticated: a file may not ask for unbounded work
+    checkIterations(kdf.iterations, opts.maxIterations ?? DEFAULT_MAX_PBKDF2_ITERATIONS);
     const salt = fromBase64Url(kdf.salt);
     key = await (opts.deriveKey ? opts.deriveKey(opts.passphrase, salt) : deriveKey(opts.passphrase, salt, { iterations: kdf.iterations }));
   }

@@ -182,3 +182,62 @@ describe('encrypted export files', () => {
     await rejects(openEncryptedFile('not json', { key }), 'bad-payload');
   });
 });
+
+describe('review fixes', () => {
+  it('binds items to their collection: a body copied across contexts does not decrypt', async () => {
+    const key = await deriveKey('k', newSalt(), { iterations: ITERATIONS });
+    const notesInner = createInMemoryProvider<EncryptedRecord>([]);
+    const contactsInner = createInMemoryProvider<EncryptedRecord>([]);
+    const notesStore = encrypted<Note>(notesInner, { key, context: 'diary:note' });
+    const contacts = encrypted<Note>(contactsInner, { key, context: 'diary:contact' });
+    await notesStore.create(notes[0]);
+    await contactsInner.create({ id: 'a', sealed: (await notesInner.getOne('a')).sealed });
+    await rejects(contacts.getOne('a'), 'decrypt-failed');
+  });
+
+  it('leaves out and reports an unreadable item, but throws when none can be read', async () => {
+    const { key, inner } = await setup();
+    await inner.create({ id: 'x', title: 'planted in clear' } as unknown as EncryptedRecord);
+    const seen: string[] = [];
+    const store = encrypted<Note>(inner, { key, onUnreadable: (r) => seen.push(String(r.id)) });
+    expect((await store.getList({})).data.map((n) => n.id).sort()).toEqual(['a', 'b', 'c']);
+    expect(seen).toEqual(['x']);
+    const wrongKey = await deriveKey('wrong', newSalt(), { iterations: ITERATIONS });
+    await rejects(encrypted<Note>(inner, { key: wrongKey, onUnreadable: () => {} }).getList({}), 'decrypt-failed');
+  });
+
+  it('a locked key fails getList as a whole', async () => {
+    const { inner } = await setup();
+    const keys = createKeyHolder();
+    await rejects(encrypted<Note>(inner, { key: keys }).getList({}), 'locked');
+  });
+
+  it('getOne refuses a slot that holds another item', async () => {
+    const { key, inner } = await setup();
+    const store = encrypted<Note>(inner, { key });
+    const z = await inner.getOne('b');
+    const lying = { ...inner, getOne: async (id: string) => (id === 'a' ? z : inner.getOne(id)) };
+    await rejects(encrypted<Note>(lying, { key }).getOne('a'), 'decrypt-failed');
+    expect((await store.getOne('a')).id).toBe('a');
+  });
+
+  it('keeps a numeric id numeric through update', async () => {
+    type Row = { id: number; n: number };
+    const key = await deriveKey('k', newSalt(), { iterations: ITERATIONS });
+    const store = encrypted<Row>(createInMemoryProvider<EncryptedRecord>([]), { key });
+    await store.create({ id: 0, n: 1 });
+    expect(await store.update('0', { n: 2 })).toEqual({ id: 0, n: 2 });
+    expect(await store.getOne('0')).toEqual({ id: 0, n: 2 });
+  });
+
+  it('refuses a file asking for too many iterations, before deriving anything', async () => {
+    const key = await deriveKey('k', newSalt(), { iterations: ITERATIONS });
+    const envelope = { app: 'x', kind: 'k', version: 1, data: 1 };
+    const file = await sealEncryptedFile(envelope, key, { kdf: { salt: newSalt(), iterations: ITERATIONS } });
+    for (const iterations of [5_000_000, 2 ** 32, 1.5, -1]) {
+      await rejects(openEncryptedFile({ ...file, kdf: { ...file.kdf!, iterations } }, { passphrase: 'k' }), 'invalid');
+    }
+    await rejects(deriveKey('k', newSalt(), { iterations: 0 }), 'invalid');
+    expect(await openEncryptedFile(file, { passphrase: 'wrong', maxIterations: ITERATIONS }).catch((e) => e.code)).toBe('decrypt-failed');
+  });
+});

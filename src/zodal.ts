@@ -14,6 +14,7 @@ import {
   type EncryptedFile,
   isSealed,
   type KeySource,
+  resolveKey,
   openEncryptedFile,
   type Sealed,
   seal,
@@ -167,19 +168,38 @@ export type EncryptedRecord = Record<string, unknown> & { sealed: Sealed };
 export interface EncryptedOptions {
   /** The key: a `CryptoKey`, a `KeyHolder` (its `lock()` takes effect at once), or a function returning one. */
   key: KeySource;
+  /**
+   * What this collection is, bound into every item (e.g. `'diary:note'`). Give one per
+   * collection when one key serves several: without it, an item copied from another
+   * collection under the same id would decrypt. Default `''`.
+   */
+  context?: string;
+  /**
+   * Called for each stored item `getList` cannot read (not sealed, altered, sealed with another
+   * key): it is left out of the list. When no item can be read, `getList` throws instead (a wrong
+   * key must not look like an empty store). Default: a `console.warn`.
+   */
+  onUnreadable?: (record: EncryptedRecord, error: unknown) => void;
   /** Field holding the unique key, kept in clear. Default `'id'`. */
   idField?: string;
   /** Page size used to read the whole inner collection. Default 500. */
   pageSize?: number;
 }
 
-const itemAad = (id: string) => `holdall:item:${id}`;
+const itemAad = (context: string, id: string) => JSON.stringify(['holdall:item', context, id]);
 
 /**
  * A `DataProvider<T>` that stores every item sealed (AES-GCM) in `inner`, its id alone in
- * clear: `{[idField]: id, sealed}`. Another script on the origin, someone holding the
- * device, and any backup of the inner store see ciphertext only; a sealed body is bound
- * to its id, so it cannot be moved to another one.
+ * clear: `{[idField]: id, sealed}`. What is stored (the browser's storage, the device, any
+ * backup of the inner store) is ciphertext only; a sealed body is bound to its id and
+ * `context`, so it cannot be moved to another id or collection. An older version of an item
+ * can still be put back unnoticed (no rollback protection). It does not protect against a
+ * script running in the page (XSS): such a script can capture the passphrase or the data
+ * as the app uses them.
+ *
+ * Values go through JSON (a `Date` comes back as a string). Items need their id before they
+ * are created (it is sealed with them). Deletes do not need the key, so they still work while
+ * locked; `updateMany` updates one item at a time, with no rollback.
  *
  * Queries (`filter`, `sort`, `search`, pagination) run on the decrypted items in memory,
  * with zodal's in-memory semantics: no field stays queryable in the store, and each
@@ -195,8 +215,12 @@ const itemAad = (id: string) => `holdall:item:${id}`;
  */
 export function encrypted<T extends Record<string, any>>(
   inner: DataProvider<EncryptedRecord>,
-  { key, idField = 'id', pageSize = 500 }: EncryptedOptions,
+  { key, context = '', idField = 'id', pageSize = 500, onUnreadable }: EncryptedOptions,
 ): DataProvider<T> {
+  const report =
+    onUnreadable ??
+    ((record: EncryptedRecord, error: unknown) =>
+      console.warn(`holdall: item "${String(record?.[idField])}" cannot be read and is left out:`, error));
   const idOf = (v: Partial<T> | EncryptedRecord): string => {
     const id = (v as Record<string, unknown>)[idField];
     if (id === undefined || id === null || id === '') {
@@ -206,12 +230,12 @@ export function encrypted<T extends Record<string, any>>(
   };
   const sealItem = async (value: T): Promise<EncryptedRecord> => {
     const id = idOf(value);
-    return { [idField]: id, sealed: await seal(value, key, { aad: itemAad(id) }) } as EncryptedRecord;
+    return { [idField]: (value as Record<string, unknown>)[idField], sealed: await seal(value, key, { aad: itemAad(context, id) }) } as EncryptedRecord;
   };
-  const openItem = async (record: EncryptedRecord): Promise<T> => {
+  const openItem = async (record: EncryptedRecord, k: KeySource = key): Promise<T> => {
     if (!isSealed(record?.sealed)) throw new HoldallError('bad-payload', `Item "${String(record?.[idField])}" is not sealed.`);
     const id = idOf(record);
-    const value = await unseal<T>(record.sealed, key, { aad: itemAad(id) });
+    const value = await unseal<T>(record.sealed, k, { aad: itemAad(context, id) });
     if (idOf(value) !== id) throw new HoldallError('decrypt-failed', `Item "${id}" holds another id.`);
     return value;
   };
@@ -222,10 +246,28 @@ export function encrypted<T extends Record<string, any>>(
       records.push(...data);
       if (data.length === 0 || data.length < pageSize || records.length >= total) break;
     }
-    return Promise.all(records.map(openItem));
+    const k = await resolveKey(key); // once: a locked key fails the call, not each item
+    const opened = await Promise.allSettled(records.map((r) => openItem(r, k)));
+    const items: T[] = [];
+    let firstError: unknown;
+    opened.forEach((o, i) => {
+      if (o.status === 'fulfilled') items.push(o.value);
+      else {
+        firstError ??= o.reason;
+        report(records[i], o.reason);
+      }
+    });
+    if (records.length > 0 && items.length === 0) throw firstError;
+    return items;
+  };
+  const openAt = async (id: string): Promise<T> => {
+    const value = await openItem(await inner.getOne(id));
+    if (idOf(value) !== String(id)) throw new HoldallError('decrypt-failed', `The store returned another item for "${id}".`);
+    return value;
   };
   const update = async (id: string, data: Partial<T>): Promise<T> => {
-    const merged = { ...(await openItem(await inner.getOne(id))), ...data, [idField]: id } as T;
+    const old = await openAt(id);
+    const merged = { ...old, ...data, [idField]: (old as Record<string, unknown>)[idField] } as T; // the id keeps its type
     await inner.update(id, await sealItem(merged));
     return merged;
   };
@@ -234,9 +276,7 @@ export function encrypted<T extends Record<string, any>>(
     async getList(params: GetListParams) {
       return createInMemoryProvider<T>(await allOpen(), { idField }).getList(params);
     },
-    async getOne(id) {
-      return openItem(await inner.getOne(id));
-    },
+    getOne: openAt,
     async create(data) {
       await inner.create(await sealItem(data as T));
       return data as T;
