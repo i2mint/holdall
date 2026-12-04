@@ -2,7 +2,12 @@ import { createInMemoryProvider } from '@zodal/store';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
+  changePassphrase,
+  createKeyBundle,
   createKeyHolder,
+  formatRecoveryKey,
+  parseRecoveryKey,
+  unlockKeyBundle,
   deriveKey,
   isHoldallError,
   newSalt,
@@ -239,5 +244,92 @@ describe('review fixes', () => {
     }
     await rejects(deriveKey('k', newSalt(), { iterations: 0 }), 'invalid');
     expect(await openEncryptedFile(file, { passphrase: 'wrong', maxIterations: ITERATIONS }).catch((e) => e.code)).toBe('decrypt-failed');
+  });
+});
+
+describe('envelope encryption: key bundle', () => {
+  const PASS = 'correct horse';
+
+  it('opens with the passphrase or the recovery key, and a wrong one is refused', async () => {
+    const { bundle, recoveryKey, key } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const sealed = await seal({ n: 1 }, key, { aad: 'x' });
+    expect(await unseal(sealed, await unlockKeyBundle(bundle, { passphrase: PASS }), { aad: 'x' })).toEqual({ n: 1 });
+    expect(await unseal(sealed, await unlockKeyBundle(bundle, { recoveryKey }), { aad: 'x' })).toEqual({ n: 1 });
+    expect(await unseal(sealed, await unlockKeyBundle(bundle, { recoveryKey: recoveryKey.toLowerCase().replaceAll('-', ' ') }), { aad: 'x' })).toEqual({ n: 1 });
+    await rejects(unlockKeyBundle(bundle, { passphrase: 'wrong' }), 'decrypt-failed');
+    const other = (await createKeyBundle(PASS, { iterations: ITERATIONS })).recoveryKey;
+    await rejects(unlockKeyBundle(bundle, { recoveryKey: other }), 'decrypt-failed');
+    await rejects(unlockKeyBundle(bundle, { recoveryKey: 'nope' }), 'invalid');
+  });
+
+  it('the bundle holds no secret in clear', async () => {
+    const { bundle, recoveryKey } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const text = JSON.stringify(bundle);
+    expect(text).not.toContain(PASS);
+    expect(text).not.toContain(recoveryKey);
+  });
+
+  it('changing the passphrase rewraps only: items stay, the old passphrase stops, the recovery key stays', async () => {
+    const { bundle, recoveryKey, key } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const sealed = await seal('item', key);
+    const next = await changePassphrase(bundle, { passphrase: PASS }, 'new pass');
+    expect(next.wrapped.recovery).toEqual(bundle.wrapped.recovery);
+    expect(next.kdf.salt).not.toBe(bundle.kdf.salt);
+    await rejects(unlockKeyBundle(next, { passphrase: PASS }), 'decrypt-failed');
+    expect(await unseal(sealed, await unlockKeyBundle(next, { passphrase: 'new pass' }))).toBe('item');
+    expect(await unseal(sealed, await unlockKeyBundle(next, { recoveryKey }))).toBe('item');
+    await rejects(changePassphrase(bundle, { passphrase: 'wrong' }, 'x'), 'decrypt-failed');
+  });
+
+  it('a forgotten passphrase is reset with the recovery key', async () => {
+    const { bundle, recoveryKey, key } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const sealed = await seal('item', key);
+    const next = await changePassphrase(bundle, { recoveryKey }, 'fresh');
+    expect(await unseal(sealed, await unlockKeyBundle(next, { passphrase: 'fresh' }))).toBe('item');
+  });
+
+  it('refuses a bundle that asks for unbounded work, or is malformed', async () => {
+    const { bundle } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    await rejects(unlockKeyBundle({ ...bundle, kdf: { ...bundle.kdf, iterations: 4_000_000_000 } }, { passphrase: PASS }), 'invalid');
+    await rejects(unlockKeyBundle({ v: 2 } as never, { passphrase: PASS }), 'bad-payload');
+  });
+
+  it('recovery keys round-trip through their text form', () => {
+    const raw = globalThis.crypto.getRandomValues(new Uint8Array(32));
+    const text = formatRecoveryKey(raw);
+    expect(text).toMatch(/^([A-Z2-7]{4}-){12}[A-Z2-7]{4}$/);
+    expect(parseRecoveryKey(text)).toEqual(raw);
+  });
+
+  it('an encrypted export carries the bundle: passphrase or recovery key opens it, a changed header does not', async () => {
+    const { bundle, recoveryKey, key } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const envelope = { app: 'notes', kind: 'note', version: 1, items: [1] };
+    const file = await sealEncryptedFile(envelope, key, { bundle });
+    expect(file.kdf).toBeUndefined();
+    expect(await openEncryptedFile(file, { passphrase: PASS })).toEqual(envelope);
+    expect(await openEncryptedFile(JSON.stringify(file), { recoveryKey })).toEqual(envelope);
+    expect(await openEncryptedFile(file, { key })).toEqual(envelope);
+    await rejects(openEncryptedFile({ ...file, version: 2 }, { passphrase: PASS }), 'decrypt-failed');
+    await rejects(openEncryptedFile({ ...file, bundle: { ...bundle, kdf: { ...bundle.kdf, iterations: ITERATIONS + 1 } } }, { passphrase: PASS }), 'decrypt-failed');
+    await rejects(sealEncryptedFile(envelope, key, { bundle, kdf: { salt: newSalt() } }), 'invalid');
+  });
+
+  it('a recovery key cannot open a file without a bundle; 0.2.0-style files still open', async () => {
+    const salt = newSalt();
+    const key = await deriveKey(PASS, salt, { iterations: ITERATIONS });
+    const envelope = { app: 'notes', kind: 'note', version: 1 };
+    const legacy = await sealEncryptedFile(envelope, key, { kdf: { salt, iterations: ITERATIONS } });
+    expect(Object.keys(legacy)).not.toContain('bundle');
+    expect(await openEncryptedFile(legacy, { passphrase: PASS })).toEqual(envelope);
+    await rejects(openEncryptedFile(legacy, { recoveryKey: 'AAAA' }), 'invalid');
+  });
+
+  it('exportEncrypted / importEncrypted take the bundle and the recovery key', async () => {
+    const { bundle, recoveryKey, key } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const persistence = createPersistence<Note>({ provider: createInMemoryProvider<Note>(notes), app: 'notes', kind: 'note', version: 1, schema });
+    const file = await exportEncrypted(persistence, { key, bundle });
+    const target = createPersistence<Note>({ provider: createInMemoryProvider<Note>([]), app: 'notes', kind: 'note', version: 1, schema });
+    const plan = await importEncrypted(target, file, { recoveryKey });
+    expect(plan.plan.added).toHaveLength(notes.length);
   });
 });
