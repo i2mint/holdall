@@ -178,6 +178,8 @@ const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
  */
 export interface KeyBundle {
   v: 1;
+  /** Random, binds both wrapped copies to this bundle, so a slot cannot be swapped in from another. */
+  id: string;
   kdf: KdfParams;
   wrapped: { passphrase: Sealed; recovery: Sealed };
 }
@@ -185,7 +187,7 @@ export interface KeyBundle {
 export const isKeyBundle = (x: unknown): x is KeyBundle => {
   const b = x as KeyBundle;
   return (
-    typeof x === 'object' && x !== null && b.v === BUNDLE_VERSION && typeof b.kdf === 'object' && b.kdf !== null &&
+    typeof x === 'object' && x !== null && b.v === BUNDLE_VERSION && typeof b.id === 'string' && typeof b.kdf === 'object' && b.kdf !== null &&
     b.kdf.name === 'PBKDF2' && b.kdf.hash === 'SHA-256' && typeof b.kdf.salt === 'string' &&
     typeof b.wrapped === 'object' && b.wrapped !== null && isSealed(b.wrapped.passphrase) && isSealed(b.wrapped.recovery)
   );
@@ -227,11 +229,11 @@ export const parseRecoveryKey = (text: string): Uint8Array => {
       acc &= (1 << bits) - 1;
     }
   }
-  if (n !== RECOVERY_KEY_BYTES) throw new HoldallError('invalid', 'This is not a recovery key.');
+  if (n !== RECOVERY_KEY_BYTES || acc !== 0) throw new HoldallError('invalid', 'This is not a recovery key.'); // the spare bits must be zero: one text per key
   return out;
 };
 
-const wrapAad = (slot: 'passphrase' | 'recovery') => `holdall-key-bundle:${BUNDLE_VERSION}:${slot}`;
+const wrapAad = (id: string, slot: 'passphrase' | 'recovery') => `holdall-key-bundle:${BUNDLE_VERSION}:${id}:${slot}`;
 const aesKey = (raw: Uint8Array, usages: KeyUsage[]) => subtle().importKey('raw', bytes(raw), 'AES-GCM', false, usages);
 
 const passphraseKek = (passphrase: string, kdf: KdfParams, maxIterations?: number) => {
@@ -250,28 +252,32 @@ async function unwrapDataKey(
     'passphrase' in how
       ? [await passphraseKek(how.passphrase, bundle.kdf, maxIterations), 'passphrase' as const]
       : [await aesKey(parseRecoveryKey(how.recoveryKey), ['encrypt', 'decrypt']), 'recovery' as const];
-  const wrapped = await unseal<string>(bundle.wrapped[slot], kek, { aad: wrapAad(slot) });
+  const wrapped = await unseal<string>(bundle.wrapped[slot], kek, { aad: wrapAad(bundle.id, slot) });
   const raw = fromBase64Url(wrapped);
   if (raw.length !== DATA_KEY_BYTES) throw new HoldallError('decrypt-failed', 'The wrapped data key has the wrong size.');
   return raw;
 }
 
-const wrapSlot = (raw: Uint8Array, kek: CryptoKey, slot: 'passphrase' | 'recovery') => seal(toBase64Url(raw), kek, { aad: wrapAad(slot) });
+const wrapSlot = (id: string, raw: Uint8Array, kek: CryptoKey, slot: 'passphrase' | 'recovery') =>
+  seal(toBase64Url(raw), kek, { aad: wrapAad(id, slot) });
 
-async function passphraseBundleFor(raw: Uint8Array, passphrase: string, recovery: Sealed, iterations?: number): Promise<KeyBundle> {
+async function passphraseBundleFor(raw: Uint8Array, passphrase: string, id: string, recovery: Sealed, iterations = DEFAULT_PBKDF2_ITERATIONS): Promise<KeyBundle> {
   const kdf: KdfParams = {
     name: 'PBKDF2',
     hash: 'SHA-256',
-    iterations: iterations ?? DEFAULT_PBKDF2_ITERATIONS,
+    iterations: checkIterations(iterations, DEFAULT_MAX_PBKDF2_ITERATIONS),
     salt: toBase64Url(newSalt()),
   };
-  return { v: BUNDLE_VERSION, kdf, wrapped: { passphrase: await wrapSlot(raw, await passphraseKek(passphrase, kdf), 'passphrase'), recovery } };
+  return { v: BUNDLE_VERSION, id, kdf, wrapped: { passphrase: await wrapSlot(id, raw, await passphraseKek(passphrase, kdf), 'passphrase'), recovery } };
 }
 
 /**
  * Start envelope encryption: a random AES-GCM-256 data key (seal items with `key`), wrapped
  * by the passphrase and by a fresh recovery key. Store `bundle` beside the data; show
  * `recoveryKey` to the person once, and never store it with the bundle.
+ *
+ * Changing the passphrase does not rotate the data key: whoever kept the old bundle and
+ * knows the old passphrase can still open data sealed with it.
  *
  * Stores written with a key derived straight from a passphrase (`deriveKey`, holdall 0.2.0)
  * keep opening with that key; a bundle is for new stores.
@@ -283,8 +289,9 @@ export async function createKeyBundle(
   if (!passphrase) throw new HoldallError('invalid', 'The passphrase is empty.');
   const raw = globalThis.crypto.getRandomValues(new Uint8Array(DATA_KEY_BYTES));
   const recoveryRaw = globalThis.crypto.getRandomValues(new Uint8Array(RECOVERY_KEY_BYTES));
-  const recovery = await wrapSlot(raw, await aesKey(recoveryRaw, ['encrypt', 'decrypt']), 'recovery');
-  const bundle = await passphraseBundleFor(raw, passphrase, recovery, iterations);
+  const id = toBase64Url(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+  const recovery = await wrapSlot(id, raw, await aesKey(recoveryRaw, ['encrypt', 'decrypt']), 'recovery');
+  const bundle = await passphraseBundleFor(raw, passphrase, id, recovery, iterations);
   return { bundle, recoveryKey: formatRecoveryKey(recoveryRaw), key: await aesKey(raw, ['encrypt', 'decrypt']) };
 }
 
@@ -306,11 +313,11 @@ export async function changePassphrase(
   bundle: KeyBundle,
   proof: { passphrase: string } | { recoveryKey: string },
   newPassphrase: string,
-  { iterations }: { iterations?: number } = {},
+  { iterations, maxIterations }: { iterations?: number; maxIterations?: number } = {},
 ): Promise<KeyBundle> {
   if (!newPassphrase) throw new HoldallError('invalid', 'The new passphrase is empty.');
-  const raw = await unwrapDataKey(bundle, proof);
-  return passphraseBundleFor(raw, newPassphrase, bundle.wrapped.recovery, iterations ?? bundle.kdf.iterations);
+  const raw = await unwrapDataKey(bundle, proof, maxIterations);
+  return passphraseBundleFor(raw, newPassphrase, bundle.id, bundle.wrapped.recovery, iterations);
 }
 
 // ---- encrypted files: a clear header, the sealed envelope ----
@@ -334,6 +341,22 @@ export interface EncryptedFile extends EncryptedFileHeader {
   sealed: Sealed;
 }
 
+// The bundle's fields in a fixed order, so a re-serialised file (reordered keys, extra fields) still verifies.
+const bundleTuple = (b: KeyBundle) => [
+  b.v, b.id, b.kdf.name, b.kdf.hash, b.kdf.iterations, b.kdf.salt,
+  b.wrapped.passphrase.v, b.wrapped.passphrase.iv, b.wrapped.passphrase.ct,
+  b.wrapped.recovery.v, b.wrapped.recovery.iv, b.wrapped.recovery.ct,
+];
+const normalBundle = (b: KeyBundle): KeyBundle => ({
+  v: b.v,
+  id: b.id,
+  kdf: { name: b.kdf.name, hash: b.kdf.hash, iterations: b.kdf.iterations, salt: b.kdf.salt },
+  wrapped: {
+    passphrase: { v: b.wrapped.passphrase.v, iv: b.wrapped.passphrase.iv, ct: b.wrapped.passphrase.ct },
+    recovery: { v: b.wrapped.recovery.v, iv: b.wrapped.recovery.iv, ct: b.wrapped.recovery.ct },
+  },
+});
+
 // A file with no `bundle` keeps the exact bytes it had in 0.2.0, so those files still open.
 const headerAad = (h: EncryptedFileHeader) =>
   JSON.stringify([
@@ -342,7 +365,7 @@ const headerAad = (h: EncryptedFileHeader) =>
     h.kind,
     h.version,
     h.kdf ? [h.kdf.name, h.kdf.hash, h.kdf.iterations, h.kdf.salt] : null,
-    ...(h.bundle ? [h.bundle] : []),
+    ...(h.bundle ? [bundleTuple(h.bundle)] : []),
   ]);
 
 /**
@@ -368,7 +391,7 @@ export async function sealEncryptedFile(
     app: envelope.app,
     kind: envelope.kind,
     version: envelope.version,
-    ...(bundle && { bundle }),
+    ...(bundle && { bundle: normalBundle(bundle) }),
     ...(kdf && {
       kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: kdf.iterations ?? DEFAULT_PBKDF2_ITERATIONS, salt: toBase64Url(kdf.salt) },
     }),
@@ -402,6 +425,7 @@ export async function openEncryptedFile(
     key = opts.key;
   } else if ('recoveryKey' in opts || file.bundle) {
     if (!file.bundle) throw new HoldallError('invalid', 'This file carries no key bundle, so a recovery key cannot open it.');
+    if ('deriveKey' in opts && opts.deriveKey) throw new HoldallError('invalid', 'A file with a key bundle is opened with its own derivation: drop `deriveKey`.');
     key = await unlockKeyBundle(file.bundle, 'recoveryKey' in opts ? { recoveryKey: opts.recoveryKey } : { passphrase: opts.passphrase }, {
       maxIterations: opts.maxIterations,
     });

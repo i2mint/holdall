@@ -2,6 +2,7 @@ import { createInMemoryProvider } from '@zodal/store';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
+  DEFAULT_PBKDF2_ITERATIONS,
   changePassphrase,
   createKeyBundle,
   createKeyHolder,
@@ -292,6 +293,37 @@ describe('envelope encryption: key bundle', () => {
     const { bundle } = await createKeyBundle(PASS, { iterations: ITERATIONS });
     await rejects(unlockKeyBundle({ ...bundle, kdf: { ...bundle.kdf, iterations: 4_000_000_000 } }, { passphrase: PASS }), 'invalid');
     await rejects(unlockKeyBundle({ v: 2 } as never, { passphrase: PASS }), 'bad-payload');
+  });
+
+  it('a recovery slot swapped in from another bundle is refused, and the id binds both slots', async () => {
+    const a = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const b = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const swapped = { ...a.bundle, wrapped: { ...a.bundle.wrapped, recovery: b.bundle.wrapped.recovery } };
+    await rejects(unlockKeyBundle(swapped, { recoveryKey: b.recoveryKey }), 'decrypt-failed');
+    await rejects(unlockKeyBundle({ ...a.bundle, id: b.bundle.id }, { passphrase: PASS }), 'decrypt-failed');
+  });
+
+  it('a hostile iteration count is capped on every path, and a reset uses the default cost', async () => {
+    const { bundle, recoveryKey } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const hostile = { ...bundle, kdf: { ...bundle.kdf, iterations: 4_000_000_000 } };
+    const next = await changePassphrase(hostile, { recoveryKey }, 'fresh', { iterations: ITERATIONS });
+    expect(next.kdf.iterations).toBe(ITERATIONS);
+    await rejects(changePassphrase(hostile, { passphrase: PASS }, 'x'), 'invalid');
+    await rejects(createKeyBundle(PASS, { iterations: 4_000_000_000 }), 'invalid');
+    expect((await changePassphrase(bundle, { recoveryKey }, 'fresh2')).kdf.iterations).toBe(DEFAULT_PBKDF2_ITERATIONS);
+  });
+
+  it('a recovery key has one text: spare bits must be zero', () => {
+    const text = formatRecoveryKey(new Uint8Array(32)).replaceAll('-', '');
+    expect(() => parseRecoveryKey(text.slice(0, -1) + 'B')).toThrow();
+  });
+
+  it('a re-serialised export (keys reordered, extra fields) still opens', async () => {
+    const { bundle, key } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const file = await sealEncryptedFile({ app: 'a', kind: 'k', version: 1 }, key, { bundle });
+    const b = file.bundle!;
+    const reordered = { ...file, bundle: { wrapped: b.wrapped, kdf: { salt: b.kdf.salt, iterations: b.kdf.iterations, hash: b.kdf.hash, name: b.kdf.name }, id: b.id, v: b.v, extra: 1 } };
+    expect(await openEncryptedFile(reordered, { passphrase: PASS })).toMatchObject({ app: 'a' });
   });
 
   it('recovery keys round-trip through their text form', () => {
