@@ -13,6 +13,7 @@ import {
   type DeriveKey,
   type EncryptedFile,
   isSealed,
+  type KeyBundle,
   type KeySource,
   resolveKey,
   openEncryptedFile,
@@ -315,19 +316,19 @@ export function encrypted<T extends Record<string, any>>(
   return provider;
 }
 
-/** The whole collection as an encrypted file (pass `kdf` with the salt so a passphrase alone opens it). */
+/** The whole collection as an encrypted file (pass `kdf` with the salt so a passphrase alone opens it, or the `bundle` of a data key from `createKeyBundle` so the passphrase or the recovery key does). */
 export async function exportEncrypted<T extends object>(
   persistence: Persistence<T>,
-  { key, kdf }: { key: KeySource; kdf?: { salt: Uint8Array; iterations?: number } },
+  { key, kdf, bundle }: { key: KeySource; kdf?: { salt: Uint8Array; iterations?: number }; bundle?: KeyBundle },
 ): Promise<EncryptedFile> {
-  return sealEncryptedFile(await persistence.exportAll(), key, { kdf });
+  return sealEncryptedFile(await persistence.exportAll(), key, { kdf, bundle });
 }
 
 /** Decrypt a file from {@link exportEncrypted} and plan its import (then `persistence.applyImport`). */
 export async function importEncrypted<T extends object>(
   persistence: Persistence<T>,
   raw: unknown,
-  opts: ({ key: KeySource } | { passphrase: string; deriveKey?: DeriveKey }) & { equals?: (a: T, b: T) => boolean },
+  opts: ({ key: KeySource } | { passphrase: string; deriveKey?: DeriveKey } | { recoveryKey: string }) & { equals?: (a: T, b: T) => boolean },
 ): Promise<PendingImport<T>> {
   return persistence.planImport(await openEncryptedFile(raw, opts), { equals: opts.equals });
 }

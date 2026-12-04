@@ -14,6 +14,14 @@
  * keys.lock();                                         // drops the key; `keys.key` now throws
  * ```
  *
+ * Envelope encryption (a passphrase you can change, and a recovery key for when you forget it):
+ *
+ * ```ts
+ * const { bundle, recoveryKey, key } = await createKeyBundle(passphrase); // store `bundle`; show `recoveryKey` once
+ * keys.unlock(await unlockKeyBundle(bundle, { passphrase }));             // or { recoveryKey }
+ * const next = await changePassphrase(bundle, { passphrase }, newPassphrase); // no item is re-encrypted
+ * ```
+ *
  * The provider wrapper (`encrypted`) is in the zodal facade, `holdall/zodal`.
  */
 import { HoldallError } from './errors';
@@ -157,6 +165,161 @@ export async function unseal<T = unknown>(sealed: Sealed, key: KeySource, { aad 
   return JSON.parse(fromUtf8.decode(plain)) as T;
 }
 
+// ---- envelope encryption: a random data key, wrapped by a passphrase and by a recovery key ----
+
+const BUNDLE_VERSION = 1;
+const DATA_KEY_BYTES = 32;
+const RECOVERY_KEY_BYTES = 32;
+const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+/**
+ * What to store beside the data (it holds no secret): the data key wrapped twice, so the
+ * passphrase or the recovery key opens it. `kdf` derives the passphrase's wrapping key.
+ */
+export interface KeyBundle {
+  v: 1;
+  /** Random, binds both wrapped copies to this bundle, so a slot cannot be swapped in from another. */
+  id: string;
+  kdf: KdfParams;
+  wrapped: { passphrase: Sealed; recovery: Sealed };
+}
+
+export const isKeyBundle = (x: unknown): x is KeyBundle => {
+  const b = x as KeyBundle;
+  return (
+    typeof x === 'object' && x !== null && b.v === BUNDLE_VERSION && typeof b.id === 'string' && typeof b.kdf === 'object' && b.kdf !== null &&
+    b.kdf.name === 'PBKDF2' && b.kdf.hash === 'SHA-256' && typeof b.kdf.salt === 'string' &&
+    typeof b.wrapped === 'object' && b.wrapped !== null && isSealed(b.wrapped.passphrase) && isSealed(b.wrapped.recovery)
+  );
+};
+
+/** A recovery key as shown to a person: 32 random bytes in base32, in groups of four (`ABCD-EFGH-…`). Render it as text or a QR code. */
+export const formatRecoveryKey = (raw: Uint8Array): string => {
+  let bits = 0;
+  let acc = 0;
+  let out = '';
+  for (const byte of raw) {
+    acc = (acc << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32[(acc >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+    acc &= (1 << bits) - 1;
+  }
+  if (bits > 0) out += BASE32[(acc << (5 - bits)) & 31];
+  return out.match(/.{1,4}/g)!.join('-');
+};
+
+/** The bytes behind a typed recovery key (case, spaces and dashes ignored). `HoldallError('invalid')` when it is not one. */
+export const parseRecoveryKey = (text: string): Uint8Array => {
+  const clean = text.toUpperCase().replace(/[\s-]/g, '');
+  const out = new Uint8Array(RECOVERY_KEY_BYTES);
+  let bits = 0;
+  let acc = 0;
+  let n = 0;
+  for (const ch of clean) {
+    const v = BASE32.indexOf(ch);
+    if (v < 0 || n >= RECOVERY_KEY_BYTES) throw new HoldallError('invalid', 'This is not a recovery key.');
+    acc = (acc << 5) | v;
+    bits += 5;
+    if (bits >= 8) {
+      out[n++] = (acc >>> (bits - 8)) & 255;
+      bits -= 8;
+      acc &= (1 << bits) - 1;
+    }
+  }
+  if (n !== RECOVERY_KEY_BYTES || acc !== 0) throw new HoldallError('invalid', 'This is not a recovery key.'); // the spare bits must be zero: one text per key
+  return out;
+};
+
+const wrapAad = (id: string, slot: 'passphrase' | 'recovery') => `holdall-key-bundle:${BUNDLE_VERSION}:${id}:${slot}`;
+const aesKey = (raw: Uint8Array, usages: KeyUsage[]) => subtle().importKey('raw', bytes(raw), 'AES-GCM', false, usages);
+
+const passphraseKek = (passphrase: string, kdf: KdfParams, maxIterations?: number) => {
+  checkIterations(kdf.iterations, maxIterations);
+  return deriveKey(passphrase, fromBase64Url(kdf.salt), { iterations: kdf.iterations });
+};
+
+/** The raw data key, unwrapped (kept inside this module: callers get the non-extractable `CryptoKey`). */
+async function unwrapDataKey(
+  bundle: KeyBundle,
+  how: { passphrase: string } | { recoveryKey: string },
+  maxIterations = DEFAULT_MAX_PBKDF2_ITERATIONS,
+): Promise<Uint8Array> {
+  if (!isKeyBundle(bundle)) throw new HoldallError('bad-payload', 'This is not a key bundle (or a version this code does not read).');
+  const [kek, slot] =
+    'passphrase' in how
+      ? [await passphraseKek(how.passphrase, bundle.kdf, maxIterations), 'passphrase' as const]
+      : [await aesKey(parseRecoveryKey(how.recoveryKey), ['encrypt', 'decrypt']), 'recovery' as const];
+  const wrapped = await unseal<string>(bundle.wrapped[slot], kek, { aad: wrapAad(bundle.id, slot) });
+  const raw = fromBase64Url(wrapped);
+  if (raw.length !== DATA_KEY_BYTES) throw new HoldallError('decrypt-failed', 'The wrapped data key has the wrong size.');
+  return raw;
+}
+
+const wrapSlot = (id: string, raw: Uint8Array, kek: CryptoKey, slot: 'passphrase' | 'recovery') =>
+  seal(toBase64Url(raw), kek, { aad: wrapAad(id, slot) });
+
+async function passphraseBundleFor(raw: Uint8Array, passphrase: string, id: string, recovery: Sealed, iterations = DEFAULT_PBKDF2_ITERATIONS): Promise<KeyBundle> {
+  const kdf: KdfParams = {
+    name: 'PBKDF2',
+    hash: 'SHA-256',
+    iterations: checkIterations(iterations, DEFAULT_MAX_PBKDF2_ITERATIONS),
+    salt: toBase64Url(newSalt()),
+  };
+  return { v: BUNDLE_VERSION, id, kdf, wrapped: { passphrase: await wrapSlot(id, raw, await passphraseKek(passphrase, kdf), 'passphrase'), recovery } };
+}
+
+/**
+ * Start envelope encryption: a random AES-GCM-256 data key (seal items with `key`), wrapped
+ * by the passphrase and by a fresh recovery key. Store `bundle` beside the data; show
+ * `recoveryKey` to the person once, and never store it with the bundle.
+ *
+ * Changing the passphrase does not rotate the data key: whoever kept the old bundle and
+ * knows the old passphrase can still open data sealed with it.
+ *
+ * Stores written with a key derived straight from a passphrase (`deriveKey`, holdall 0.2.0)
+ * keep opening with that key; a bundle is for new stores.
+ */
+export async function createKeyBundle(
+  passphrase: string,
+  { iterations }: { iterations?: number } = {},
+): Promise<{ bundle: KeyBundle; recoveryKey: string; key: CryptoKey }> {
+  if (!passphrase) throw new HoldallError('invalid', 'The passphrase is empty.');
+  const raw = globalThis.crypto.getRandomValues(new Uint8Array(DATA_KEY_BYTES));
+  const recoveryRaw = globalThis.crypto.getRandomValues(new Uint8Array(RECOVERY_KEY_BYTES));
+  const id = toBase64Url(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+  const recovery = await wrapSlot(id, raw, await aesKey(recoveryRaw, ['encrypt', 'decrypt']), 'recovery');
+  const bundle = await passphraseBundleFor(raw, passphrase, id, recovery, iterations);
+  return { bundle, recoveryKey: formatRecoveryKey(recoveryRaw), key: await aesKey(raw, ['encrypt', 'decrypt']) };
+}
+
+/** The data key (hand it to `keys.unlock`), from the passphrase or the recovery key. `HoldallError('decrypt-failed')` when it is wrong. */
+export async function unlockKeyBundle(
+  bundle: KeyBundle,
+  how: { passphrase: string } | { recoveryKey: string },
+  { maxIterations }: { maxIterations?: number } = {},
+): Promise<CryptoKey> {
+  return aesKey(await unwrapDataKey(bundle, how, maxIterations), ['encrypt', 'decrypt']);
+}
+
+/**
+ * A new bundle under a new passphrase: only the wrapped key changes (a new salt too), so no
+ * item is re-encrypted and the recovery key still works. Prove the old passphrase, or, after
+ * forgetting it, the recovery key.
+ */
+export async function changePassphrase(
+  bundle: KeyBundle,
+  proof: { passphrase: string } | { recoveryKey: string },
+  newPassphrase: string,
+  { iterations, maxIterations }: { iterations?: number; maxIterations?: number } = {},
+): Promise<KeyBundle> {
+  if (!newPassphrase) throw new HoldallError('invalid', 'The new passphrase is empty.');
+  const raw = await unwrapDataKey(bundle, proof, maxIterations);
+  return passphraseBundleFor(raw, newPassphrase, bundle.id, bundle.wrapped.recovery, iterations);
+}
+
 // ---- encrypted files: a clear header, the sealed envelope ----
 
 export const ENCRYPTED_FILE_FORMAT = 'holdall-encrypted';
@@ -168,16 +331,42 @@ export interface EncryptedFileHeader {
   app: string;
   kind: string;
   version: number;
-  /** How the key was derived; absent when the caller manages keys itself. */
+  /** How the key was derived; absent when the caller manages keys itself or uses a `bundle`. */
   kdf?: KdfParams;
+  /** The wrapped data key, when the file is sealed with a key from {@link createKeyBundle}: the passphrase or the recovery key opens it. */
+  bundle?: KeyBundle;
 }
 
 export interface EncryptedFile extends EncryptedFileHeader {
   sealed: Sealed;
 }
 
+// The bundle's fields in a fixed order, so a re-serialised file (reordered keys, extra fields) still verifies.
+const bundleTuple = (b: KeyBundle) => [
+  b.v, b.id, b.kdf.name, b.kdf.hash, b.kdf.iterations, b.kdf.salt,
+  b.wrapped.passphrase.v, b.wrapped.passphrase.iv, b.wrapped.passphrase.ct,
+  b.wrapped.recovery.v, b.wrapped.recovery.iv, b.wrapped.recovery.ct,
+];
+const normalBundle = (b: KeyBundle): KeyBundle => ({
+  v: b.v,
+  id: b.id,
+  kdf: { name: b.kdf.name, hash: b.kdf.hash, iterations: b.kdf.iterations, salt: b.kdf.salt },
+  wrapped: {
+    passphrase: { v: b.wrapped.passphrase.v, iv: b.wrapped.passphrase.iv, ct: b.wrapped.passphrase.ct },
+    recovery: { v: b.wrapped.recovery.v, iv: b.wrapped.recovery.iv, ct: b.wrapped.recovery.ct },
+  },
+});
+
+// A file with no `bundle` keeps the exact bytes it had in 0.2.0, so those files still open.
 const headerAad = (h: EncryptedFileHeader) =>
-  JSON.stringify([h.format, h.app, h.kind, h.version, h.kdf ? [h.kdf.name, h.kdf.hash, h.kdf.iterations, h.kdf.salt] : null]);
+  JSON.stringify([
+    h.format,
+    h.app,
+    h.kind,
+    h.version,
+    h.kdf ? [h.kdf.name, h.kdf.hash, h.kdf.iterations, h.kdf.salt] : null,
+    ...(h.bundle ? [bundleTuple(h.bundle)] : []),
+  ]);
 
 /**
  * Seal an envelope (e.g. `await persistence.exportAll()`) into an encrypted file: ciphertext
@@ -187,17 +376,22 @@ const headerAad = (h: EncryptedFileHeader) =>
  * `kdf` must say how `key` was made: the salt and iterations given to {@link deriveKey}.
  * A key from another derivation (another iteration count, a memory-hard function) writes
  * a file a passphrase alone cannot open; leave `kdf` out then, and open it with the key.
+ * With a data key from {@link createKeyBundle}, pass its `bundle` instead of `kdf`: the file
+ * then opens with the passphrase or the recovery key.
  */
 export async function sealEncryptedFile(
   envelope: { app: string; kind: string; version: number },
   key: KeySource,
-  { kdf }: { kdf?: { salt: Uint8Array; iterations?: number } } = {},
+  { kdf, bundle }: { kdf?: { salt: Uint8Array; iterations?: number }; bundle?: KeyBundle } = {},
 ): Promise<EncryptedFile> {
+  if (kdf && bundle) throw new HoldallError('invalid', 'Give `kdf` or `bundle`, not both.');
+  if (bundle && !isKeyBundle(bundle)) throw new HoldallError('bad-payload', 'This is not a key bundle.');
   const header: EncryptedFileHeader = {
     format: ENCRYPTED_FILE_FORMAT,
     app: envelope.app,
     kind: envelope.kind,
     version: envelope.version,
+    ...(bundle && { bundle: normalBundle(bundle) }),
     ...(kdf && {
       kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: kdf.iterations ?? DEFAULT_PBKDF2_ITERATIONS, salt: toBase64Url(kdf.salt) },
     }),
@@ -210,12 +404,12 @@ export const isEncryptedFile = (x: unknown): x is EncryptedFile =>
 
 /**
  * The envelope an encrypted file holds (text or parsed JSON). Give the `key`, or the
- * `passphrase` when the file carries its `kdf` header. Then hand the result to
+ * `passphrase` when the file carries its `kdf` header, or the `passphrase` / `recoveryKey` when it carries a `bundle`. Then hand the result to
  * `parseCollection` / `persistence.planImport` as any export file.
  */
 export async function openEncryptedFile(
   raw: unknown,
-  opts: ({ key: KeySource } | { passphrase: string; deriveKey?: DeriveKey }) & { maxIterations?: number },
+  opts: ({ key: KeySource } | { passphrase: string; deriveKey?: DeriveKey } | { recoveryKey: string }) & { maxIterations?: number },
 ): Promise<unknown> {
   let file = raw;
   if (typeof raw === 'string') {
@@ -229,6 +423,12 @@ export async function openEncryptedFile(
   let key: KeySource;
   if ('key' in opts) {
     key = opts.key;
+  } else if ('recoveryKey' in opts || file.bundle) {
+    if (!file.bundle) throw new HoldallError('invalid', 'This file carries no key bundle, so a recovery key cannot open it.');
+    if ('deriveKey' in opts && opts.deriveKey) throw new HoldallError('invalid', 'A file with a key bundle is opened with its own derivation: drop `deriveKey`.');
+    key = await unlockKeyBundle(file.bundle, 'recoveryKey' in opts ? { recoveryKey: opts.recoveryKey } : { passphrase: opts.passphrase }, {
+      maxIterations: opts.maxIterations,
+    });
   } else {
     const { kdf } = file;
     if (!kdf || kdf.name !== 'PBKDF2' || kdf.hash !== 'SHA-256' || typeof kdf.salt !== 'string') {
