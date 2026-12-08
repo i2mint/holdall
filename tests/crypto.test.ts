@@ -346,6 +346,23 @@ describe('envelope encryption: key bundle', () => {
     await rejects(sealEncryptedFile(envelope, key, { bundle, kdf: { salt: newSalt() } }), 'invalid');
   });
 
+  it('a bundle header is refused with a key that is not its data key (the file would never open)', async () => {
+    const envelope = { app: 'notes', kind: 'note', version: 1 };
+    const { bundle, key } = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const other = await createKeyBundle(PASS, { iterations: ITERATIONS });
+    const derived = await deriveKey(PASS, newSalt(), { iterations: ITERATIONS });
+    await rejects(sealEncryptedFile(envelope, derived, { bundle }), 'invalid');
+    await rejects(sealEncryptedFile(envelope, other.key, { bundle }), 'invalid');
+    const persistence = createPersistence<Note>({ provider: createInMemoryProvider<Note>(notes), app: 'notes', kind: 'note', version: 1, schema });
+    await rejects(exportEncrypted(persistence, { key: derived, bundle }), 'invalid');
+    // the key from unlocking (a later visit) and a holder of it are accepted
+    const unlocked = await unlockKeyBundle(bundle, { passphrase: PASS });
+    const holder = createKeyHolder();
+    holder.unlock(unlocked);
+    expect(await openEncryptedFile(await sealEncryptedFile(envelope, holder, { bundle }), { passphrase: PASS })).toEqual(envelope);
+    expect(await openEncryptedFile(await sealEncryptedFile(envelope, key, { bundle }), { passphrase: PASS })).toEqual(envelope);
+  });
+
   it('a recovery key cannot open a file without a bundle; 0.2.0-style files still open', async () => {
     const salt = newSalt();
     const key = await deriveKey(PASS, salt, { iterations: ITERATIONS });
@@ -363,5 +380,20 @@ describe('envelope encryption: key bundle', () => {
     const target = createPersistence<Note>({ provider: createInMemoryProvider<Note>([]), app: 'notes', kind: 'note', version: 1, schema });
     const plan = await importEncrypted(target, file, { recoveryKey });
     expect(plan.plan.added).toHaveLength(notes.length);
+  });
+});
+
+describe('a bundle key across the package entries (CJS builds bundle each entry separately)', () => {
+  it('a key from `holdall` seals through `holdall/zodal` in the CJS build', async () => {
+    const { createRequire } = await import('node:module');
+    const { existsSync } = await import('node:fs');
+    const require = createRequire(import.meta.url);
+    if (!existsSync(new URL('../dist/index.cjs', import.meta.url))) return; // needs `pnpm build`
+    const core = require('../dist/index.cjs');
+    const zodal = require('../dist/zodal.cjs');
+    const { bundle, key } = await core.createKeyBundle('correct horse battery staple', { iterations: ITERATIONS });
+    const persistence = zodal.createPersistence({ provider: createInMemoryProvider<Note>(notes), app: 'notes', kind: 'note', version: 1, schema });
+    const file = await zodal.exportEncrypted(persistence, { key, bundle });
+    expect(file.bundle.id).toBe(bundle.id);
   });
 });
