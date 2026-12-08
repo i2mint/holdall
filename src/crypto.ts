@@ -241,6 +241,15 @@ const passphraseKek = (passphrase: string, kdf: KdfParams, maxIterations?: numbe
   return deriveKey(passphrase, fromBase64Url(kdf.salt), { iterations: kdf.iterations });
 };
 
+// Which bundle each data key handed out here belongs to. The key is non-extractable, so
+// this is the only way to tell, before writing a file, that a `bundle` header will open it.
+const bundleOfKey = new WeakMap<CryptoKey, string>();
+const bundleKey = async (raw: Uint8Array, id: string) => {
+  const key = await aesKey(raw, ['encrypt', 'decrypt']);
+  bundleOfKey.set(key, id);
+  return key;
+};
+
 /** The raw data key, unwrapped (kept inside this module: callers get the non-extractable `CryptoKey`). */
 async function unwrapDataKey(
   bundle: KeyBundle,
@@ -292,7 +301,7 @@ export async function createKeyBundle(
   const id = toBase64Url(globalThis.crypto.getRandomValues(new Uint8Array(16)));
   const recovery = await wrapSlot(id, raw, await aesKey(recoveryRaw, ['encrypt', 'decrypt']), 'recovery');
   const bundle = await passphraseBundleFor(raw, passphrase, id, recovery, iterations);
-  return { bundle, recoveryKey: formatRecoveryKey(recoveryRaw), key: await aesKey(raw, ['encrypt', 'decrypt']) };
+  return { bundle, recoveryKey: formatRecoveryKey(recoveryRaw), key: await bundleKey(raw, id) };
 }
 
 /** The data key (hand it to `keys.unlock`), from the passphrase or the recovery key. `HoldallError('decrypt-failed')` when it is wrong. */
@@ -301,13 +310,16 @@ export async function unlockKeyBundle(
   how: { passphrase: string } | { recoveryKey: string },
   { maxIterations }: { maxIterations?: number } = {},
 ): Promise<CryptoKey> {
-  return aesKey(await unwrapDataKey(bundle, how, maxIterations), ['encrypt', 'decrypt']);
+  return bundleKey(await unwrapDataKey(bundle, how, maxIterations), bundle.id);
 }
 
 /**
  * A new bundle under a new passphrase: only the wrapped key changes (a new salt too), so no
  * item is re-encrypted and the recovery key still works. Prove the old passphrase, or, after
  * forgetting it, the recovery key.
+ *
+ * The recovery slot is copied as it is: without the recovery key nothing can tell whether
+ * it still opens, so a damaged slot stays damaged. Proving with the recovery key checks it.
  */
 export async function changePassphrase(
   bundle: KeyBundle,
@@ -386,6 +398,12 @@ export async function sealEncryptedFile(
 ): Promise<EncryptedFile> {
   if (kdf && bundle) throw new HoldallError('invalid', 'Give `kdf` or `bundle`, not both.');
   if (bundle && !isKeyBundle(bundle)) throw new HoldallError('bad-payload', 'This is not a key bundle.');
+  if (bundle && bundleOfKey.get(await resolveKey(key)) !== bundle.id)
+    throw new HoldallError(
+      'invalid',
+      'This key is not the data key of this bundle, so the file would not open with its passphrase or recovery key. ' +
+        'Seal with the key from `createKeyBundle` or `unlockKeyBundle` for this bundle, or leave `bundle` out.',
+    );
   const header: EncryptedFileHeader = {
     format: ENCRYPTED_FILE_FORMAT,
     app: envelope.app,
