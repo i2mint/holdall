@@ -382,3 +382,18 @@ describe('envelope encryption: key bundle', () => {
     expect(plan.plan.added).toHaveLength(notes.length);
   });
 });
+
+describe('a bundle key across the package entries (CJS builds bundle each entry separately)', () => {
+  it('a key from `holdall` seals through `holdall/zodal` in the CJS build', async () => {
+    const { createRequire } = await import('node:module');
+    const { existsSync } = await import('node:fs');
+    const require = createRequire(import.meta.url);
+    if (!existsSync(new URL('../dist/index.cjs', import.meta.url))) return; // needs `pnpm build`
+    const core = require('../dist/index.cjs');
+    const zodal = require('../dist/zodal.cjs');
+    const { bundle, key } = await core.createKeyBundle('correct horse battery staple', { iterations: ITERATIONS });
+    const persistence = zodal.createPersistence({ provider: createInMemoryProvider<Note>(notes), app: 'notes', kind: 'note', version: 1, schema });
+    const file = await zodal.exportEncrypted(persistence, { key, bundle });
+    expect(file.bundle.id).toBe(bundle.id);
+  });
+});

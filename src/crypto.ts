@@ -243,7 +243,11 @@ const passphraseKek = (passphrase: string, kdf: KdfParams, maxIterations?: numbe
 
 // Which bundle each data key handed out here belongs to. The key is non-extractable, so
 // this is the only way to tell, before writing a file, that a `bundle` header will open it.
-const bundleOfKey = new WeakMap<CryptoKey, string>();
+// One map per process, not per module copy: the CJS build bundles each entry (`holdall`,
+// `holdall/zodal`) with its own copy of this module, and a key from one must pass the other.
+const BUNDLE_OF_KEY = Symbol.for('holdall.bundleOfKey');
+const bundleOfKey: WeakMap<CryptoKey, string> = ((globalThis as Record<symbol, unknown>)[BUNDLE_OF_KEY] ??=
+  new WeakMap<CryptoKey, string>()) as WeakMap<CryptoKey, string>;
 const bundleKey = async (raw: Uint8Array, id: string) => {
   const key = await aesKey(raw, ['encrypt', 'decrypt']);
   bundleOfKey.set(key, id);
@@ -390,6 +394,8 @@ const headerAad = (h: EncryptedFileHeader) =>
  * a file a passphrase alone cannot open; leave `kdf` out then, and open it with the key.
  * With a data key from {@link createKeyBundle}, pass its `bundle` instead of `kdf`: the file
  * then opens with the passphrase or the recovery key.
+ * The key must be the one `createKeyBundle` or `unlockKeyBundle` returned for that bundle (a
+ * copy made by `structuredClone`, e.g. kept in IndexedDB or sent to a worker, is refused: unlock again).
  */
 export async function sealEncryptedFile(
   envelope: { app: string; kind: string; version: number },
@@ -398,7 +404,8 @@ export async function sealEncryptedFile(
 ): Promise<EncryptedFile> {
   if (kdf && bundle) throw new HoldallError('invalid', 'Give `kdf` or `bundle`, not both.');
   if (bundle && !isKeyBundle(bundle)) throw new HoldallError('bad-payload', 'This is not a key bundle.');
-  if (bundle && bundleOfKey.get(await resolveKey(key)) !== bundle.id)
+  const resolved = await resolveKey(key); // once: a function source is called once, and a lock between two calls cannot change the answer
+  if (bundle && bundleOfKey.get(resolved) !== bundle.id)
     throw new HoldallError(
       'invalid',
       'This key is not the data key of this bundle, so the file would not open with its passphrase or recovery key. ' +
@@ -414,7 +421,7 @@ export async function sealEncryptedFile(
       kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: kdf.iterations ?? DEFAULT_PBKDF2_ITERATIONS, salt: toBase64Url(kdf.salt) },
     }),
   };
-  return { ...header, sealed: await seal(envelope, key, { aad: headerAad(header) }) };
+  return { ...header, sealed: await seal(envelope, resolved, { aad: headerAad(header) }) };
 }
 
 export const isEncryptedFile = (x: unknown): x is EncryptedFile =>
