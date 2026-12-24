@@ -160,6 +160,11 @@ describe('zodal facade: a store that caps its pages', () => {
     const capped = store(many, { cap: 4 });
     const { getList } = capped.provider;
     capped.provider.getList = async (params: any) => ({ ...(await getList(params)), total: null as any });
+    const counted = store(many);
+    const list = counted.provider.getList;
+    counted.provider.getList = async (params: any) => ({ ...(await list(params)), total: '23' as any });
+    await createPersistence<any>({ ...demo, provider: counted.provider, pageSize: 10 }).exportAll();
+    expect(counted.pages).toEqual(['1x10', '2x10', '3x10']);
     expect(Object.keys((await createPersistence<any>({ ...demo, provider: capped.provider, pageSize: 10 }).exportAll()).data.items)).toEqual(ids);
     capped.provider.getList = async (params: any) => {
       if (params.pagination.page > 2) throw new Error('offline');
@@ -211,7 +216,10 @@ describe('zodal facade: what an import writes', () => {
     expect((await p.applyImport(pending)).failed).toHaveLength(1);
     expect((await p.applyImport(pending, { renameKey: () => '2' })).renamed).toEqual([{ from: '1', to: '2' }]);
     expect(held.get('2')).toEqual({ id: 2, n: 2 });
-    expect((await p.applyImport(pending, { renameKey: () => 'NaN' })).failed).toHaveLength(1);
+    const loose = store([{ id: 1, n: 1 }]);
+    const q = createPersistence<any>({ app: demo.app, kind: demo.kind, version: demo.version, provider: loose.provider });
+    await q.applyImport(await q.planImport(thingFile([{ id: 1, n: 2 }])), { renameKey: () => 'NaN' });
+    expect([...loose.held.values()].map((v: any) => v.id)).toEqual([1, 'NaN']);
   });
 
   it('a schema that changes the value does not make a rename fail', async () => {
@@ -237,6 +245,14 @@ describe('zodal facade: what an import writes', () => {
     const p = createPersistence<any>({ ...demo, provider });
     const report = await p.applyImport(await p.planImport(thingFile([{ id: 'a', n: 2 }])), { policy: 'overwrite' });
     expect(report).toMatchObject({ overwritten: ['a'], failed: [] });
+  });
+
+  it('leaves alone, and does not count, the fields only the store knows', async () => {
+    const { provider, held } = store([{ id: 'a', n: 1, createdAt: 5 }], { json: true });
+    const p = createPersistence<any>({ ...demo, provider, schema: z.object({ id: z.string(), n: z.number() }) });
+    const report = await p.applyImport(await p.planImport(thingFile([{ id: 'a', n: 2 }])), { policy: 'overwrite' });
+    expect(report).toMatchObject({ overwritten: ['a'], failed: [] });
+    expect(held.get('a')).toEqual({ id: 'a', n: 2, createdAt: 5 });
   });
 
   it('names the fields when the store refuses to clear them', async () => {

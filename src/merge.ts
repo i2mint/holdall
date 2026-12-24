@@ -30,11 +30,12 @@ export interface ImportPlan<V> {
 }
 
 /**
- * Whether a plan's held `key` has this very value, so that a conflicting item an earlier import kept
- * under a new key is not written again. Beside the plan, not in it: a plan is plain data that can be
- * cloned or stored, and a plan that was resolves without this check.
+ * Where a plan keeps `(key, value) => whether its held key has this very value`, so that a conflicting
+ * item an earlier import kept under a new key is not written again. Not enumerable: the plan stays
+ * plain data that can be compared, cloned or stored, and a copy resolves without this check.
  */
-const holdsOf = new WeakMap<object, (key: string, value: unknown) => boolean>();
+const HOLDS = Symbol.for('holdall.holds');
+type Holds<V> = (key: string, value: V) => boolean;
 
 /** Equality by RFC 8785 canonical JSON: key order and number formatting do not matter. */
 export const canonicalEquals = (a: unknown, b: unknown): boolean => canonicalize(a) === canonicalize(b);
@@ -51,9 +52,9 @@ export function planImport<V>(
   { equals = canonicalEquals }: { equals?: (a: V, b: V) => boolean } = {},
 ): ImportPlan<V> {
   const heldMap = new Map(toEntries(held));
-  const holds = (key: string, value: V) => heldMap.has(key) && equals(heldMap.get(key) as V, value);
+  const holds: Holds<V> = (key, value) => heldMap.has(key) && equals(heldMap.get(key) as V, value);
   const plan: ImportPlan<V> = { added: [], identical: [], conflicts: [], heldKeys: [...heldMap.keys()] };
-  holdsOf.set(plan, holds as (key: string, value: unknown) => boolean);
+  Object.defineProperty(plan, HOLDS, { value: holds });
   for (const [key, value] of toEntries(incoming)) {
     if (!heldMap.has(key)) plan.added.push([key, value]);
     else if (holds(key, value)) plan.identical.push(key);
@@ -118,7 +119,7 @@ export function resolveImport<V>(plan: ImportPlan<V>, opts: ResolveOptions<V> = 
   const choiceFor = (key: string) => (Object.hasOwn(decisions, key) ? decisions[key] : policy);
   const overwritten = new Set(plan.conflicts.filter(({ key }) => choiceFor(key) === 'overwrite').map(({ key }) => key));
   // A copy about to be overwritten does not count as held.
-  const holds = holdsOf.get(plan);
+  const holds = (plan as { [HOLDS]?: Holds<V> })[HOLDS];
   const isHeld = (key: string, value: V) => !overwritten.has(key) && holds?.(key, value) === true;
   for (const { key, incoming } of plan.conflicts) {
     const choice = choiceFor(key);

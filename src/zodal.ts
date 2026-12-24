@@ -26,8 +26,8 @@ import { exportCollection, parseCollection, type ParsedCollection } from './coll
 import { type Envelope, type EnvelopeSpec, unwrap, validateWith, wrap } from './envelope';
 import { HoldallError } from './errors';
 import { makeShareLink, readShareLink, type ShareLink, type ShareLinkOptions } from './link';
-import { canonicalEquals, type ImportPlan, type ImportWrite, planImport, resolveImport, type ResolveOptions } from './merge';
-import { readAllPages } from './pages';
+import { type ImportPlan, type ImportWrite, planImport, resolveImport, type ResolveOptions } from './merge';
+import { readAllPages, safeEquals } from './pages';
 
 export interface PersistenceOptions<T> extends EnvelopeSpec<T> {
   provider: DataProvider<T>;
@@ -70,21 +70,30 @@ export function createPersistence<T extends object>(opts: PersistenceOptions<T>)
       pageSize,
     });
 
-  /** Replace a held item without `upsert`: `update` merges, so the fields the new value lacks are cleared by name. */
+  /** The fields of a held item that are the app's: those its schema keeps (a store may add its own, `created_at`), or all when there is none or it refuses the item. */
+  const ownFields = (item: T): string[] => {
+    try {
+      return Object.keys(validateWith(item, spec.schema) as object);
+    } catch {
+      return Object.keys(item);
+    }
+  };
+
+  /** Replace a held item without `upsert`: `update` merges, so the app's fields that the new value lacks are cleared by name. */
   const replace = async (existing: T, value: T) => {
     const old = existing as Record<string, unknown>;
-    const gone = Object.keys(old).filter((k) => !Object.hasOwn(value, k) && old[k] !== undefined && old[k] !== null);
+    const gone = ownFields(existing).filter((k) => !Object.hasOwn(value, k) && old[k] !== undefined && old[k] !== null);
     let stored: Record<string, unknown> | undefined;
     try {
       stored = (await provider.update(keyOf(value), { ...Object.fromEntries(gone.map((k) => [k, undefined])), ...value })) as typeof stored;
     } catch (e) {
       if (!gone.length) throw e;
-      throw new HoldallError('invalid', `The store refused the item, with its old ${gone.join(', ')} cleared: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+      throw new HoldallError('invalid', `Updating the item failed (it also asked to clear its old ${gone.join(', ')}): ${e instanceof Error ? e.message : String(e)}`, { cause: e });
     }
     // A store that sends the update as JSON loses those `undefined`s and answers with the merged item.
     // Another value than the old one is the store's own (a default, a time it sets).
-    const kept = gone.filter((k) => stored?.[k] !== undefined && canonicalEquals(stored[k], old[k]));
-    if (kept.length) throw new HoldallError('invalid', `The store merged the item instead of replacing it: it still has the old ${kept.join(', ')}.`);
+    const kept = gone.filter((k) => stored?.[k] !== undefined && safeEquals(stored[k], old[k]));
+    if (kept.length) throw new HoldallError('invalid', `The store merged the item instead of replacing it: it still has the old ${kept.join(', ')} (or set the same again).`);
   };
 
   // The plan already knows whether a key is held, so no probing read (which would mistake a network error for "absent").

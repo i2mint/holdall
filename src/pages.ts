@@ -6,6 +6,15 @@
 
 import { canonicalEquals } from './merge';
 
+/** `canonicalEquals` for values that may not be JSON (a bigint, `NaN`): those are never equal. */
+export const safeEquals = (a: unknown, b: unknown): boolean => {
+  try {
+    return canonicalEquals(a, b);
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Every row, in the store's order. `read(page, pageSize)` asks for one page, counted from 1. The
  * walk ends when `total` rows are read, on an empty page, or on pages with no row not seen before
@@ -32,8 +41,10 @@ export async function readAllPages<R>(
   let stale = 0;
   let previous: R[] = [];
   for (let page = 1; ; page++) {
-    const { data, total } = await read(page, size);
-    const isRepeat = data.length > 0 && data.some((row) => idOf(row) == null) && canonicalEquals(data, previous);
+    const answer = await read(page, size);
+    const { data } = answer;
+    const total = answer.total == null ? NaN : Number(answer.total); // SQL counts may arrive as text
+    const isRepeat = data.length > 0 && data.some((row) => idOf(row) == null) && safeEquals(data, previous);
     previous = data;
     const fresh = isRepeat ? [] : data.filter((row) => !seen.has(idOf(row) ?? row));
     for (const row of fresh) seen.add(idOf(row) ?? row);
