@@ -29,7 +29,7 @@ import { fromBase64Url, toBase64Url } from './link';
 
 /** PBKDF2-SHA-256 iterations: OWASP's 2023 figure for this hash. */
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
-/** The most iterations `openEncryptedFile` runs for a file's say-so (the count is read before anything is authenticated). */
+/** The most iterations `openEncryptedFile` runs for a file's say-so (the count is read before anything is authenticated), so also the most `sealEncryptedFile` writes. */
 export const DEFAULT_MAX_PBKDF2_ITERATIONS = 2_000_000;
 const MAX_UINT32 = 2 ** 32 - 1;
 
@@ -389,7 +389,8 @@ const headerAad = (h: EncryptedFileHeader) =>
  * plus a clear header (app, kind, version, and `kdf` when given, so `openEncryptedFile` can
  * re-derive the key from a passphrase). The header is authenticated: altering it fails decryption.
  *
- * `kdf` must say how `key` was made: the salt and iterations given to {@link deriveKey}.
+ * `kdf` must say how `key` was made: the salt and iterations given to {@link deriveKey} (at most
+ * {@link DEFAULT_MAX_PBKDF2_ITERATIONS}, or the file would be refused when opened).
  * A key from another derivation (another iteration count, a memory-hard function) writes
  * a file a passphrase alone cannot open; leave `kdf` out then, and open it with the key.
  * With a data key from {@link createKeyBundle}, pass its `bundle` instead of `kdf`: the file
@@ -404,6 +405,7 @@ export async function sealEncryptedFile(
 ): Promise<EncryptedFile> {
   if (kdf && bundle) throw new HoldallError('invalid', 'Give `kdf` or `bundle`, not both.');
   if (bundle && !isKeyBundle(bundle)) throw new HoldallError('bad-payload', 'This is not a key bundle.');
+  const iterations = kdf && checkIterations(kdf.iterations ?? DEFAULT_PBKDF2_ITERATIONS, DEFAULT_MAX_PBKDF2_ITERATIONS);
   const resolved = await resolveKey(key); // once: a function source is called once, and a lock between two calls cannot change the answer
   if (bundle && bundleOfKey.get(resolved) !== bundle.id)
     throw new HoldallError(
@@ -417,9 +419,7 @@ export async function sealEncryptedFile(
     kind: envelope.kind,
     version: envelope.version,
     ...(bundle && { bundle: normalBundle(bundle) }),
-    ...(kdf && {
-      kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: kdf.iterations ?? DEFAULT_PBKDF2_ITERATIONS, salt: toBase64Url(kdf.salt) },
-    }),
+    ...(kdf && iterations && { kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations, salt: toBase64Url(kdf.salt) } }),
   };
   return { ...header, sealed: await seal(envelope, resolved, { aad: headerAad(header) }) };
 }

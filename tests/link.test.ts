@@ -8,6 +8,7 @@ import {
   linkTier,
   makeShareLink,
   readShareLink,
+  setUrlParam,
   stripUrlParams,
   toBase64Url,
 } from '../src';
@@ -110,6 +111,15 @@ describe('link robustness', () => {
   it('leaves a URL alone when there is nothing to strip', () => {
     expect(stripUrlParams('https://x.test/#section-3', ['s'])).toBe('https://x.test/#section-3');
     expect(stripUrlParams('https://x.test/?q=a%20b', ['s'], { part: 'search' })).toBe('https://x.test/?q=a%20b');
+  });
+
+  it('a param replaces a plain anchor, which cannot stay beside it', () => {
+    expect(setUrlParam('https://x.test/#section-3', 's', 'v')).toBe('https://x.test/#s=v');
+    expect(setUrlParam('https://x.test/#section-3', 'q', 'v', { part: 'search' })).toBe('https://x.test/?q=v#section-3');
+    expect(setUrlParam('https://x.test/#/editor', 's', 'v')).toBe('https://x.test/#/editor?s=v');
+    expect(setUrlParam('https://x.test/#/editor?wide', 's', 'v')).toBe('https://x.test/#/editor?wide=&s=v');
+    expect(setUrlParam('https://x.test/#p=1', 's', 'v')).toBe('https://x.test/#p=1&s=v');
+    expect(readShareLink(makeShareLink({ a: 1 }, 'https://x.test/#section-3').url)).toEqual({ a: 1 });
   });
 
   it('strips local-id params from both query and fragment when sharing', () => {

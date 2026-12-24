@@ -14,6 +14,15 @@ describe('collection files', () => {
     expect(parsed.rejected.map((r) => [r.key, r.error.code])).toEqual([['bad', 'invalid']]);
   });
 
+  it('reports an item whose migration throws, and reads the others', () => {
+    const v2 = { ...spec, version: 2, migrations: { 1: (d: any) => ({ id: d.id, text: d.body.trim() }) } };
+    const file = { app: 'demo', kind: 'note:collection', version: 1, data: { items: { a: { id: 'a', body: ' x ' }, old: { id: 'old' } } } };
+    const parsed = parseCollection(file, v2);
+    expect(parsed.items).toEqual([['a', { id: 'a', text: 'x' }]]);
+    expect(parsed.rejected.map((r) => [r.key, r.error.code])).toEqual([['old', 'invalid']]);
+    expect((parsed.rejected[0].error.detail as { cause: unknown }).cause).toBeInstanceOf(TypeError);
+  });
+
   it('accepts a single-item envelope when given keyOf', () => {
     const one = wrap({ id: 'z', text: 'y' }, spec);
     expect(parseCollection(one, spec, { keyOf: (v) => v.id }).items).toEqual([['z', { id: 'z', text: 'y' }]]);

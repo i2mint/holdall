@@ -6,7 +6,7 @@
  * running code, so an old link keeps working and a new file never gets
  * silently truncated by an old app.
  */
-import { HoldallError } from './errors';
+import { HoldallError, isHoldallError } from './errors';
 
 /** Minimal Standard Schema v1 shape (https://standardschema.dev). Zod 4, Valibot and ArkType implement it. */
 export interface StandardSchemaV1<Input = unknown, Output = Input> {
@@ -65,13 +65,18 @@ export function isEnvelope(raw: unknown): raw is Envelope {
   return typeof r.app === 'string' && typeof r.kind === 'string' && Number.isInteger(r.version) && 'data' in r;
 }
 
-/** Run migrations from `from` up to `to`. Throws `missing-migration` on a gap. */
+/** Run migrations from `from` up to `to`. Throws `missing-migration` on a gap, `invalid` when a migration throws (its error is the `detail`'s `cause`). */
 export function runMigrations(data: unknown, from: number, to: number, migrations: Migrations = {}): unknown {
   let out = data;
   for (let v = from; v < to; v++) {
     const step = migrations[v];
     if (!step) throw new HoldallError('missing-migration', `No migration from version ${v} to ${v + 1}.`, { from: v });
-    out = step(out);
+    try {
+      out = step(out);
+    } catch (e) {
+      if (isHoldallError(e)) throw e;
+      throw new HoldallError('invalid', `The migration from version ${v} failed: ${e instanceof Error ? e.message : String(e)}`, { from: v, cause: e });
+    }
     if (out === undefined) throw new HoldallError('invalid', `The migration from version ${v} returned nothing.`, { from: v });
   }
   return out;

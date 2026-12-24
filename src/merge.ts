@@ -27,6 +27,8 @@ export interface ImportPlan<V> {
   conflicts: Conflict<V>[];
   /** Every key held before the import (used to find a free name when renaming). */
   heldKeys: string[];
+  /** Whether `key` holds this very value: a conflicting item kept under a new key by an earlier import is not written again. */
+  holds?: (key: string, value: V) => boolean;
 }
 
 /** Equality by RFC 8785 canonical JSON: key order and number formatting do not matter. */
@@ -44,10 +46,11 @@ export function planImport<V>(
   { equals = canonicalEquals }: { equals?: (a: V, b: V) => boolean } = {},
 ): ImportPlan<V> {
   const heldMap = new Map(toEntries(held));
-  const plan: ImportPlan<V> = { added: [], identical: [], conflicts: [], heldKeys: [...heldMap.keys()] };
+  const holds = (key: string, value: V) => heldMap.has(key) && equals(heldMap.get(key) as V, value);
+  const plan: ImportPlan<V> = { added: [], identical: [], conflicts: [], heldKeys: [...heldMap.keys()], holds };
   for (const [key, value] of toEntries(incoming)) {
     if (!heldMap.has(key)) plan.added.push([key, value]);
-    else if (equals(heldMap.get(key) as V, value)) plan.identical.push(key);
+    else if (holds(key, value)) plan.identical.push(key);
     else plan.conflicts.push({ key, existing: heldMap.get(key) as V, incoming: value });
   }
   return plan;
@@ -82,6 +85,7 @@ export interface ImportWrite<V> {
 export interface ImportResolution<V> {
   writes: ImportWrite<V>[];
   skipped: string[];
+  /** Incoming keys already held with an equal value, under their own key or the one an earlier import gave them. */
   identical: string[];
 }
 
@@ -105,19 +109,29 @@ export function resolveImport<V>(plan: ImportPlan<V>, opts: ResolveOptions<V> = 
     skipped: [],
     identical: [...plan.identical],
   };
+  const choiceFor = (key: string) => (Object.hasOwn(decisions, key) ? decisions[key] : policy);
+  const overwritten = new Set(plan.conflicts.filter(({ key }) => choiceFor(key) === 'overwrite').map(({ key }) => key));
+  // A copy about to be overwritten does not count as held.
+  const isHeld = (key: string, value: V) => !overwritten.has(key) && plan.holds?.(key, value) === true;
   for (const { key, incoming } of plan.conflicts) {
-    const choice = Object.hasOwn(decisions, key) ? decisions[key] : policy;
+    const choice = choiceFor(key);
     if (choice === 'skip') out.skipped.push(key);
     else if (choice === 'overwrite') out.writes.push({ key, value: incoming, action: 'overwrite' });
     else {
       let attempt = 1;
       let newKey = renameKey(key, attempt, prefix);
-      while (taken.has(newKey)) {
+      let value = rekey(incoming, newKey);
+      while (taken.has(newKey) && !isHeld(newKey, value)) {
         if (++attempt > MAX_RENAME_ATTEMPTS) throw new Error(`renameKey found no free key for "${key}" after ${MAX_RENAME_ATTEMPTS} attempts.`);
         newKey = renameKey(key, attempt, prefix);
+        value = rekey(incoming, newKey);
+      }
+      if (taken.has(newKey)) {
+        out.identical.push(key);
+        continue;
       }
       taken.add(newKey);
-      out.writes.push({ key: newKey, value: rekey(incoming, newKey), action: 'rename', from: key });
+      out.writes.push({ key: newKey, value, action: 'rename', from: key });
     }
   }
   return out;
