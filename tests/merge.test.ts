@@ -55,3 +55,31 @@ describe('import resolution edge cases', () => {
     expect(resolveImport(plan, { policy: 'skip' }).skipped).toEqual(['toString']);
   });
 });
+
+describe('importing again', () => {
+  const rekey = (v: { id: string; n: number }, id: string) => ({ ...v, id });
+  const incoming = { b: { id: 'b', n: 2 } };
+
+  it('counts a conflicting item as identical when an earlier import kept it under a new key', () => {
+    const plan = planImport({ b: { id: 'b', n: 1 }, 'imported-b': { id: 'imported-b', n: 9 }, 'imported-2-b': { id: 'imported-2-b', n: 2 } }, incoming);
+    expect(resolveImport(plan, { rekey })).toEqual({ writes: [], skipped: [], identical: ['b'] });
+  });
+
+  it('writes it when that copy is being overwritten in the same import', () => {
+    const plan = planImport(
+      { b: { id: 'b', n: 1 }, 'imported-b': { id: 'imported-b', n: 2 } },
+      { ...incoming, 'imported-b': { id: 'imported-b', n: 3 } },
+    );
+    const { writes } = resolveImport(plan, { rekey, decisions: { 'imported-b': 'overwrite' } });
+    expect(writes.map((w) => [w.key, w.value.n])).toEqual([['imported-2-b', 2], ['imported-b', 3]]);
+  });
+
+  it('compares with the `equals` of the plan; the plan is plain data, and a clone of it still resolves', () => {
+    const held = { b: { id: 'b', n: 1, at: 0 }, 'imported-b': { id: 'imported-b', n: 2, at: 0 } };
+    const equals = (x: { n: number }, y: { n: number }) => x.n === y.n;
+    const plan = planImport(held, { b: { id: 'b', n: 2, at: 5 } }, { equals });
+    const own = { rekey: (v: { id: string; n: number; at: number }, id: string) => ({ ...v, id }) };
+    expect(resolveImport(plan, own).identical).toEqual(['b']);
+    expect(resolveImport(structuredClone(plan), own).writes.map((w) => w.key)).toEqual(['imported-2-b']);
+  });
+});

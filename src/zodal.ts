@@ -23,10 +23,11 @@ import {
   unseal,
 } from './crypto';
 import { exportCollection, parseCollection, type ParsedCollection } from './collection';
-import { type Envelope, type EnvelopeSpec, unwrap, wrap } from './envelope';
+import { type Envelope, type EnvelopeSpec, unwrap, validateWith, wrap } from './envelope';
 import { HoldallError } from './errors';
 import { makeShareLink, readShareLink, type ShareLink, type ShareLinkOptions } from './link';
-import { type ImportPlan, planImport, resolveImport, type ResolveOptions } from './merge';
+import { type ImportPlan, type ImportWrite, planImport, resolveImport, type ResolveOptions } from './merge';
+import { readAllPages, safeEquals } from './pages';
 
 export interface PersistenceOptions<T> extends EnvelopeSpec<T> {
   provider: DataProvider<T>;
@@ -44,7 +45,7 @@ export interface ImportReport {
   skipped: string[];
   identical: string[];
   rejected: { key: string; message: string }[];
-  /** Writes the provider refused (quota, validation): the data is still in the file. */
+  /** Writes the provider refused or did not make as asked (quota, validation, a new id the schema refuses): the data is still in the file. */
   failed: { key: string; message: string }[];
 }
 
@@ -56,22 +57,64 @@ export interface PendingImport<T> {
 export function createPersistence<T extends object>(opts: PersistenceOptions<T>) {
   const { provider, idField = 'id', pageSize = 500, now, ...spec } = opts;
   const keyOf = (v: T) => String((v as Record<string, unknown>)[idField]);
-  const rekey = (v: T, key: string) => ({ ...v, [idField]: key }) as T;
+  // A number id stays a number when the new key spells one (as a `renameKey` of the app's may).
+  const rekey = (v: T, key: string) => {
+    const wasNumber = typeof (v as Record<string, unknown>)[idField] === 'number';
+    return { ...v, [idField]: wasNumber && Number.isFinite(Number(key)) && String(Number(key)) === key ? Number(key) : key } as T;
+  };
 
-  // Read every page: some providers (PostgREST, Supabase) silently cap unpaginated reads.
-  const all = async () => {
-    const out: T[] = [];
-    for (let page = 1; ; page++) {
-      const { data, total } = await provider.getList({ pagination: { page, pageSize } });
-      out.push(...data);
-      if (data.length === 0 || data.length < pageSize || out.length >= total) return out;
+  // Read every page: some providers (PostgREST, Supabase) silently cap unpaginated reads, and page sizes too.
+  const all = () =>
+    readAllPages<T>((page, size) => provider.getList({ pagination: { page, pageSize: size } }), {
+      idOf: (v) => (v as Record<string, unknown>)[idField],
+      pageSize,
+    });
+
+  /** The fields of a held item that are the app's: those its schema keeps (a store may add its own, `created_at`), or all when there is none or it refuses the item. */
+  const ownFields = (item: T): string[] => {
+    try {
+      return Object.keys(validateWith(item, spec.schema) as object);
+    } catch {
+      return Object.keys(item);
     }
   };
 
+  /** Replace a held item without `upsert`: `update` merges, so the app's fields that the new value lacks are cleared by name. */
+  const replace = async (existing: T, value: T) => {
+    const old = existing as Record<string, unknown>;
+    const gone = ownFields(existing).filter((k) => !Object.hasOwn(value, k) && old[k] !== undefined && old[k] !== null);
+    let stored: Record<string, unknown> | undefined;
+    try {
+      stored = (await provider.update(keyOf(value), { ...Object.fromEntries(gone.map((k) => [k, undefined])), ...value })) as typeof stored;
+    } catch (e) {
+      if (!gone.length) throw e;
+      throw new HoldallError('invalid', `Updating the item failed (it also asked to clear its old ${gone.join(', ')}): ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+    }
+    // A store that sends the update as JSON loses those `undefined`s and answers with the merged item.
+    // Another value than the old one is the store's own (a default, a time it sets).
+    const kept = gone.filter((k) => stored?.[k] !== undefined && safeEquals(stored[k], old[k]));
+    if (kept.length) throw new HoldallError('invalid', `The store merged the item instead of replacing it: it still has the old ${kept.join(', ')} (or set the same again).`);
+  };
+
   // The plan already knows whether a key is held, so no probing read (which would mistake a network error for "absent").
-  const write = (value: T, isNew: boolean) => {
-    if (provider.upsert) return provider.upsert(value);
-    return isNew ? provider.create(value) : provider.update(keyOf(value), value);
+  const write = async ({ key, value, action }: ImportWrite<T>, conflicts: Map<string, { existing: T }>) => {
+    if (provider.upsert) await provider.upsert(value);
+    else if (action === 'overwrite') await replace(conflicts.get(key)!.existing, value);
+    else await provider.create(value);
+  };
+
+  const passes = (value: T) => {
+    try {
+      validateWith(value, spec.schema);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** Refuse a renamed item whose new id is what the schema objects to: stored, it could not be read back from an export. */
+  const checkRenamed = ({ key, value, from }: ImportWrite<T>, incoming: T) => {
+    if (passes(value) || !passes(incoming)) return;
+    throw new HoldallError('invalid', `"${from}" cannot be kept as "${key}": the schema refuses that ${idField}. Give one it takes with the \`renameKey\` option.`);
   };
 
   return {
@@ -102,6 +145,7 @@ export function createPersistence<T extends object>(opts: PersistenceOptions<T>)
     /** Apply a plan. Default policy renames conflicting incoming items with a prefix. */
     async applyImport(pending: PendingImport<T>, resolve: Omit<ResolveOptions<T>, 'rekey'> = {}): Promise<ImportReport> {
       const res = resolveImport(pending.plan, { ...resolve, rekey });
+      const conflicts = new Map(pending.plan.conflicts.map((c) => [c.key, c]));
       const report: ImportReport = {
         added: [],
         overwritten: [],
@@ -113,7 +157,8 @@ export function createPersistence<T extends object>(opts: PersistenceOptions<T>)
       };
       for (const w of res.writes) {
         try {
-          await write(w.value, w.action !== 'overwrite');
+          if (w.action === 'rename') checkRenamed(w, conflicts.get(w.from as string)!.incoming);
+          await write(w, conflicts);
         } catch (e) {
           report.failed.push({ key: w.key, message: e instanceof Error ? e.message : String(e) });
           continue;
@@ -241,12 +286,10 @@ export function encrypted<T extends Record<string, any>>(
     return value;
   };
   const allOpen = async (): Promise<T[]> => {
-    const records: EncryptedRecord[] = [];
-    for (let page = 1; ; page++) {
-      const { data, total } = await inner.getList({ pagination: { page, pageSize } });
-      records.push(...data);
-      if (data.length === 0 || data.length < pageSize || records.length >= total) break;
-    }
+    const records = await readAllPages<EncryptedRecord>((page, size) => inner.getList({ pagination: { page, pageSize: size } }), {
+      idOf: (record) => record?.[idField],
+      pageSize,
+    });
     const k = await resolveKey(key); // once: a locked key fails the call, not each item
     const opened = await Promise.allSettled(records.map((r) => openItem(r, k)));
     const items: T[] = [];

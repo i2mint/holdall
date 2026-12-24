@@ -248,6 +248,18 @@ describe('review fixes', () => {
   });
 });
 
+describe('encrypted file: iteration count', () => {
+  it('seals no file that opening would refuse', async () => {
+    const key = await deriveKey('k', newSalt(), { iterations: ITERATIONS });
+    const envelope = { app: 'x', kind: 'k', version: 1, data: 1 };
+    for (const iterations of [2_000_001, 0, 1.5]) {
+      await rejects(sealEncryptedFile(envelope, key, { kdf: { salt: newSalt(), iterations } }), 'invalid');
+    }
+    const file = await sealEncryptedFile(envelope, key, { kdf: { salt: newSalt() } });
+    expect(file.kdf!.iterations).toBe(600_000);
+  });
+});
+
 describe('envelope encryption: key bundle', () => {
   const PASS = 'correct horse';
 
