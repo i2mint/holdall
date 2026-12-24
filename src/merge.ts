@@ -27,9 +27,14 @@ export interface ImportPlan<V> {
   conflicts: Conflict<V>[];
   /** Every key held before the import (used to find a free name when renaming). */
   heldKeys: string[];
-  /** Whether `key` holds this very value: a conflicting item kept under a new key by an earlier import is not written again. */
-  holds?: (key: string, value: V) => boolean;
 }
+
+/**
+ * Whether a plan's held `key` has this very value, so that a conflicting item an earlier import kept
+ * under a new key is not written again. Beside the plan, not in it: a plan is plain data that can be
+ * cloned or stored, and a plan that was resolves without this check.
+ */
+const holdsOf = new WeakMap<object, (key: string, value: unknown) => boolean>();
 
 /** Equality by RFC 8785 canonical JSON: key order and number formatting do not matter. */
 export const canonicalEquals = (a: unknown, b: unknown): boolean => canonicalize(a) === canonicalize(b);
@@ -47,7 +52,8 @@ export function planImport<V>(
 ): ImportPlan<V> {
   const heldMap = new Map(toEntries(held));
   const holds = (key: string, value: V) => heldMap.has(key) && equals(heldMap.get(key) as V, value);
-  const plan: ImportPlan<V> = { added: [], identical: [], conflicts: [], heldKeys: [...heldMap.keys()], holds };
+  const plan: ImportPlan<V> = { added: [], identical: [], conflicts: [], heldKeys: [...heldMap.keys()] };
+  holdsOf.set(plan, holds as (key: string, value: unknown) => boolean);
   for (const [key, value] of toEntries(incoming)) {
     if (!heldMap.has(key)) plan.added.push([key, value]);
     else if (holds(key, value)) plan.identical.push(key);
@@ -112,7 +118,8 @@ export function resolveImport<V>(plan: ImportPlan<V>, opts: ResolveOptions<V> = 
   const choiceFor = (key: string) => (Object.hasOwn(decisions, key) ? decisions[key] : policy);
   const overwritten = new Set(plan.conflicts.filter(({ key }) => choiceFor(key) === 'overwrite').map(({ key }) => key));
   // A copy about to be overwritten does not count as held.
-  const isHeld = (key: string, value: V) => !overwritten.has(key) && plan.holds?.(key, value) === true;
+  const holds = holdsOf.get(plan);
+  const isHeld = (key: string, value: V) => !overwritten.has(key) && holds?.(key, value) === true;
   for (const { key, incoming } of plan.conflicts) {
     const choice = choiceFor(key);
     if (choice === 'skip') out.skipped.push(key);

@@ -4,6 +4,8 @@
  * (`walkPages`, which it does not export).
  */
 
+import { canonicalEquals } from './merge';
+
 /**
  * Every row, in the store's order. `read(page, pageSize)` asks for one page, counted from 1. The
  * walk ends when `total` rows are read, on an empty page, or on pages with no row not seen before
@@ -15,7 +17,8 @@
  * short too and brings nothing new, the first one was short for another reason: the walk goes back
  * to the size asked.
  *
- * `idOf` says which rows of different pages are the same one; a row with no id counts as its own.
+ * `idOf` says which rows of different pages are the same one. A row with no id counts as its own,
+ * unless its whole page repeats the one before (a store that ignores the page asked).
  */
 export async function readAllPages<R>(
   read: (page: number, pageSize: number) => Promise<{ data: R[]; total: number }>,
@@ -27,12 +30,15 @@ export async function readAllPages<R>(
   let mayBeCapped = true;
   let back: { size: number; page: number } | undefined; // where to go on if the shorter size brings nothing
   let stale = 0;
+  let previous: R[] = [];
   for (let page = 1; ; page++) {
     const { data, total } = await read(page, size);
-    const fresh = data.filter((row) => !seen.has(idOf(row) ?? row));
+    const isRepeat = data.length > 0 && data.some((row) => idOf(row) == null) && canonicalEquals(data, previous);
+    previous = data;
+    const fresh = isRepeat ? [] : data.filter((row) => !seen.has(idOf(row) ?? row));
     for (const row of fresh) seen.add(idOf(row) ?? row);
     rows.push(...fresh);
-    if (rows.length >= total) return rows;
+    if (Number.isFinite(total) && rows.length >= total) return rows;
     const isShort = data.length < size;
     if (back && isShort && !fresh.length) {
       ({ size, page } = back);

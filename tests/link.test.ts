@@ -119,6 +119,7 @@ describe('link robustness', () => {
     expect(setUrlParam('https://x.test/#/editor', 's', 'v')).toBe('https://x.test/#/editor?s=v');
     expect(setUrlParam('https://x.test/#/editor?wide', 's', 'v')).toBe('https://x.test/#/editor?wide=&s=v');
     expect(setUrlParam('https://x.test/#p=1', 's', 'v')).toBe('https://x.test/#p=1&s=v');
+    expect(setUrlParam('https://x.test/#a&b', 's', 'v')).toBe('https://x.test/#a=&b=&s=v');
     expect(readShareLink(makeShareLink({ a: 1 }, 'https://x.test/#section-3').url)).toEqual({ a: 1 });
   });
 

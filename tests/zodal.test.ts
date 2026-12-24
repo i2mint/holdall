@@ -148,6 +148,26 @@ describe('zodal facade: a store that caps its pages', () => {
     expect(Object.keys((await read(hidden)).data.items)).toEqual(ids.filter((id) => id !== 'i3' && id !== 'i14'));
   });
 
+  it('ends too when the rows have no id or the total is null, and says so when a page cannot be read', async () => {
+    const s = store(many);
+    let asked = 0;
+    s.provider.getList = async () => {
+      if (++asked > 20) throw new Error('endless');
+      return { data: many.map(({ n }) => ({ n })), total: undefined as any }; // fresh rows, whatever page is asked
+    };
+    await createPersistence<any>({ ...demo, provider: s.provider, pageSize: 10 }).exportAll();
+    expect(asked).toBeLessThan(5);
+    const capped = store(many, { cap: 4 });
+    const { getList } = capped.provider;
+    capped.provider.getList = async (params: any) => ({ ...(await getList(params)), total: null as any });
+    expect(Object.keys((await createPersistence<any>({ ...demo, provider: capped.provider, pageSize: 10 }).exportAll()).data.items)).toEqual(ids);
+    capped.provider.getList = async (params: any) => {
+      if (params.pagination.page > 2) throw new Error('offline');
+      return getList(params);
+    };
+    await expect(createPersistence<any>({ ...demo, provider: capped.provider, pageSize: 10 }).exportAll()).rejects.toThrow('offline'); // never a part as if whole
+  });
+
   it('an encrypted store reads every item too', async () => {
     const key = await deriveKey('k', newSalt(), { iterations: 1000 });
     const { provider } = store([], { cap: 4 });
@@ -191,6 +211,7 @@ describe('zodal facade: what an import writes', () => {
     expect((await p.applyImport(pending)).failed).toHaveLength(1);
     expect((await p.applyImport(pending, { renameKey: () => '2' })).renamed).toEqual([{ from: '1', to: '2' }]);
     expect(held.get('2')).toEqual({ id: 2, n: 2 });
+    expect((await p.applyImport(pending, { renameKey: () => 'NaN' })).failed).toHaveLength(1);
   });
 
   it('a schema that changes the value does not make a rename fail', async () => {
@@ -207,6 +228,23 @@ describe('zodal facade: what an import writes', () => {
     const report = await p.applyImport(await p.planImport(thingFile([{ id: 'a', n: 2 }])), { policy: 'overwrite' });
     expect(report).toMatchObject({ overwritten: ['a'], failed: [] });
     expect(JSON.parse(JSON.stringify(held.get('a')))).toEqual({ id: 'a', n: 2 });
+  });
+
+  it('takes a field that was empty, or that the store sets itself, for replaced', async () => {
+    const { provider } = store([{ id: 'a', n: 1, note: null, updatedAt: 1, status: 'done', tag: 'x' }]);
+    const update = provider.update;
+    provider.update = async (id: string, patch: any) => ({ ...(await update(id, patch)), note: null, updatedAt: 2, status: 'open', tag: null }) as any;
+    const p = createPersistence<any>({ ...demo, provider });
+    const report = await p.applyImport(await p.planImport(thingFile([{ id: 'a', n: 2 }])), { policy: 'overwrite' });
+    expect(report).toMatchObject({ overwritten: ['a'], failed: [] });
+  });
+
+  it('names the fields when the store refuses to clear them', async () => {
+    const { provider } = store([{ id: 'a', n: 1, legacy: 'x' }]);
+    provider.update = async () => { throw new Error('Unrecognized key'); };
+    const p = createPersistence<any>({ ...demo, provider });
+    const report = await p.applyImport(await p.planImport(thingFile([{ id: 'a', n: 2 }])), { policy: 'overwrite' });
+    expect(report.failed).toEqual([{ key: 'a', message: expect.stringMatching(/legacy.*Unrecognized key/) }]);
   });
 
   it('says so when the store kept fields the file does not have', async () => {

@@ -74,12 +74,12 @@ describe('importing again', () => {
     expect(writes.map((w) => [w.key, w.value.n])).toEqual([['imported-2-b', 2], ['imported-b', 3]]);
   });
 
-  it('compares with the `equals` of the plan, and still resolves a plan that lost its functions', () => {
+  it('compares with the `equals` of the plan; the plan is plain data, and a clone of it still resolves', () => {
     const held = { b: { id: 'b', n: 1, at: 0 }, 'imported-b': { id: 'imported-b', n: 2, at: 0 } };
     const equals = (x: { n: number }, y: { n: number }) => x.n === y.n;
     const plan = planImport(held, { b: { id: 'b', n: 2, at: 5 } }, { equals });
     const own = { rekey: (v: { id: string; n: number; at: number }, id: string) => ({ ...v, id }) };
     expect(resolveImport(plan, own).identical).toEqual(['b']);
-    expect(resolveImport(JSON.parse(JSON.stringify(plan)), own).writes.map((w) => w.key)).toEqual(['imported-2-b']);
+    expect(resolveImport(structuredClone(plan), own).writes.map((w) => w.key)).toEqual(['imported-2-b']);
   });
 });

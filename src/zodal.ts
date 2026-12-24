@@ -26,7 +26,7 @@ import { exportCollection, parseCollection, type ParsedCollection } from './coll
 import { type Envelope, type EnvelopeSpec, unwrap, validateWith, wrap } from './envelope';
 import { HoldallError } from './errors';
 import { makeShareLink, readShareLink, type ShareLink, type ShareLinkOptions } from './link';
-import { type ImportPlan, type ImportWrite, planImport, resolveImport, type ResolveOptions } from './merge';
+import { canonicalEquals, type ImportPlan, type ImportWrite, planImport, resolveImport, type ResolveOptions } from './merge';
 import { readAllPages } from './pages';
 
 export interface PersistenceOptions<T> extends EnvelopeSpec<T> {
@@ -60,7 +60,7 @@ export function createPersistence<T extends object>(opts: PersistenceOptions<T>)
   // A number id stays a number when the new key spells one (as a `renameKey` of the app's may).
   const rekey = (v: T, key: string) => {
     const wasNumber = typeof (v as Record<string, unknown>)[idField] === 'number';
-    return { ...v, [idField]: wasNumber && String(Number(key)) === key ? Number(key) : key } as T;
+    return { ...v, [idField]: wasNumber && Number.isFinite(Number(key)) && String(Number(key)) === key ? Number(key) : key } as T;
   };
 
   // Read every page: some providers (PostgREST, Supabase) silently cap unpaginated reads, and page sizes too.
@@ -72,10 +72,18 @@ export function createPersistence<T extends object>(opts: PersistenceOptions<T>)
 
   /** Replace a held item without `upsert`: `update` merges, so the fields the new value lacks are cleared by name. */
   const replace = async (existing: T, value: T) => {
-    const gone = Object.keys(existing).filter((k) => !Object.hasOwn(value, k));
-    const stored = await provider.update(keyOf(value), { ...Object.fromEntries(gone.map((k) => [k, undefined])), ...value });
+    const old = existing as Record<string, unknown>;
+    const gone = Object.keys(old).filter((k) => !Object.hasOwn(value, k) && old[k] !== undefined && old[k] !== null);
+    let stored: Record<string, unknown> | undefined;
+    try {
+      stored = (await provider.update(keyOf(value), { ...Object.fromEntries(gone.map((k) => [k, undefined])), ...value })) as typeof stored;
+    } catch (e) {
+      if (!gone.length) throw e;
+      throw new HoldallError('invalid', `The store refused the item, with its old ${gone.join(', ')} cleared: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+    }
     // A store that sends the update as JSON loses those `undefined`s and answers with the merged item.
-    const kept = gone.filter((k) => (stored as Record<string, unknown> | undefined)?.[k] !== undefined);
+    // Another value than the old one is the store's own (a default, a time it sets).
+    const kept = gone.filter((k) => stored?.[k] !== undefined && canonicalEquals(stored[k], old[k]));
     if (kept.length) throw new HoldallError('invalid', `The store merged the item instead of replacing it: it still has the old ${kept.join(', ')}.`);
   };
 

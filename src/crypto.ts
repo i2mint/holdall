@@ -390,7 +390,8 @@ const headerAad = (h: EncryptedFileHeader) =>
  * re-derive the key from a passphrase). The header is authenticated: altering it fails decryption.
  *
  * `kdf` must say how `key` was made: the salt and iterations given to {@link deriveKey} (at most
- * {@link DEFAULT_MAX_PBKDF2_ITERATIONS}, or the file would be refused when opened).
+ * {@link DEFAULT_MAX_PBKDF2_ITERATIONS}, as for a key bundle: a file with more is refused by whoever opens it
+ * without raising `maxIterations`).
  * A key from another derivation (another iteration count, a memory-hard function) writes
  * a file a passphrase alone cannot open; leave `kdf` out then, and open it with the key.
  * With a data key from {@link createKeyBundle}, pass its `bundle` instead of `kdf`: the file

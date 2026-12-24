@@ -65,7 +65,7 @@ import { parseCollection, planImport, resolveImport } from 'holdall';
 const { items, rejected } = parseCollection(fileText, spec);          // bad items are reported, not fatal
 const plan = planImport(heldEntries, items);                          // {added, identical, conflicts}
 // show "3 new, 5 already here, 2 differ"; let the user choose per conflict, or accept the default
-const { writes, skipped } = resolveImport(plan, { decisions: { b: 'overwrite' } });   // others: renamed to "imported-<key>"; importing the same file again changes nothing
+const { writes, skipped } = resolveImport(plan, { decisions: { b: 'overwrite' } });   // others: renamed to "imported-<key>", and not written again when an earlier import did so
 ```
 
 Equality is by RFC 8785 canonical JSON, so key order does not create false conflicts.

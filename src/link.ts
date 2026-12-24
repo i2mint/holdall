@@ -165,11 +165,11 @@ function withParams(url: URL, part: UrlPart, params: URLSearchParams): URL {
   return out;
 }
 
-/** Return a copy of `url` with `key=value` set in its fragment (default) or query. Other params are kept; a plain anchor (`#section-3`) is replaced. */
+/** Return a copy of `url` with `key=value` set in its fragment (default) or query. Other params are kept; a fragment that is one bare word (`#section-3`) is an anchor and is replaced. */
 export function setUrlParam(url: string | URL, key: string, value: string, { part = 'hash' as UrlPart } = {}): string {
   const u = new URL(String(url));
   // A plain anchor (`#section-3`) is not a param: a fragment holds one or the other, so the param replaces it.
-  if (part === 'hash' && !splitHash(u).route && !u.hash.includes('=')) u.hash = '';
+  if (part === 'hash' && !splitHash(u).route && !/[=&]/.test(u.hash)) u.hash = '';
   const params = paramsOf(u, part);
   params.set(key, value);
   return withParams(u, part, params).href;
